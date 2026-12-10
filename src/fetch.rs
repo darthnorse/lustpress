@@ -13,6 +13,30 @@ use tracing::{debug, info, warn};
 
 const PROXY_COOLDOWN_SECS: u64 = 60;
 
+/// Network-level failures worth one more attempt. Builder, redirect-limit and status errors are
+/// deterministic and would fail the same way again. A truncated or corrupt body surfaces from
+/// `Response::bytes()` as a decode error, indistinguishable from other body read failures.
+pub(crate) fn is_transient(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout() || err.is_request() || err.is_body() || err.is_decode()
+}
+
+/// Runs an idempotent upstream attempt, repeating it once on a transient error. Each client call
+/// is bounded by the client's own timeout; a proxy that failed the first attempt is in cooldown
+/// for the second, so the retry goes direct.
+async fn retry_once_on_transient<T, F, Fut>(attempt: F) -> Result<T, reqwest::Error>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T, reqwest::Error>>,
+{
+    match attempt().await {
+        Err(err) if is_transient(&err) => {
+            warn!("Transient upstream error, retrying once: {err}");
+            attempt().await
+        }
+        result => result,
+    }
+}
+
 pub const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 pub fn least_factor(n: i64) -> i64 {
@@ -318,10 +342,12 @@ impl FetchService {
         );
         headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
 
-        let res = self
-            .send_with_direct_fallback(|c| c.get(base_url).headers(headers.clone()))
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed to connect to PornHub: {e}")))?;
+        let headers = &headers;
+        let res = retry_once_on_transient(|| {
+            self.send_with_direct_fallback(move |c| c.get(base_url).headers(headers.clone()))
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to connect to PornHub: {e}")))?;
 
         let mut cookie_parts = Vec::new();
         for cookie_header in res.headers().get_all(reqwest::header::SET_COOKIE) {
@@ -366,6 +392,29 @@ impl FetchService {
         Ok(final_cookies)
     }
 
+    /// GETs `url` and reads the whole body, retrying once on a transient send or body error.
+    /// A non-2xx status is an answer, not a failure, so it is returned without a retry.
+    async fn get_bytes<F>(&self, url: &str, build_req: F) -> Result<axum::body::Bytes, AppError>
+    where
+        F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    {
+        let build_req = &build_req;
+        let outcome = retry_once_on_transient(|| async move {
+            let res = self.send_with_direct_fallback(build_req).await?;
+            if !res.status().is_success() {
+                return Ok(Err(res.status()));
+            }
+            res.bytes().await.map(Ok)
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+
+        outcome.map_err(|status| AppError::Upstream {
+            status,
+            url: url.to_string(),
+        })
+    }
+
     /// Fetches raw upstream response bytes (bypassing cache) using zero-copy `Bytes`,
     /// automatically handling PornHub challenge detection and cookie re-authentication.
     pub async fn fetch_raw_uncached(&self, url: &str) -> Result<axum::body::Bytes, AppError> {
@@ -377,8 +426,8 @@ impl FetchService {
         };
 
         debug!("[FETCH] {url}");
-        let res = self
-            .send_with_direct_fallback(|c| {
+        let bytes = self
+            .get_bytes(url, |c| {
                 let req = c.get(url);
                 if let Some(ref cookies) = ph_cookies {
                     req.header(USER_AGENT, BROWSER_UA)
@@ -393,20 +442,7 @@ impl FetchService {
                     req.header(USER_AGENT, &self.default_ua)
                 }
             })
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        if !res.status().is_success() {
-            return Err(AppError::Upstream {
-                status: res.status(),
-                url: url.to_string(),
-            });
-        }
-
-        let bytes = res
-            .bytes()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+            .await?;
 
         // Check if Pornhub challenge appeared on target video page (zero-allocation byte window check)
         if is_pornhub && has_ph_challenge(&bytes) {
@@ -416,27 +452,14 @@ impl FetchService {
                 *guard = None;
             }
             let new_cookies = self.get_pornhub_cookies().await?;
-            let retry_res = self
-                .send_with_direct_fallback(|c| {
+            return self
+                .get_bytes(url, |c| {
                     c.get(url)
                         .header(USER_AGENT, BROWSER_UA)
                         .header(COOKIE, &new_cookies)
                         .header(REFERER, "https://www.pornhub.com/")
                 })
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-
-            if !retry_res.status().is_success() {
-                return Err(AppError::Upstream {
-                    status: retry_res.status(),
-                    url: url.to_string(),
-                });
-            }
-
-            return retry_res
-                .bytes()
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()));
+                .await;
         }
 
         Ok(bytes)
@@ -821,5 +844,161 @@ mod tests {
             assert_eq!(hits.load(Ordering::Relaxed), expected);
             assert_eq!(parse_count.load(Ordering::Relaxed), expected);
         }
+    }
+
+    async fn scripted_server(
+        responses: Vec<&'static [u8]>,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let n = hits_bg.fetch_add(1, Ordering::Relaxed);
+                let reply = responses[n.min(responses.len() - 1)];
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(reply).await;
+            }
+        });
+        (addr, hits)
+    }
+
+    const TRUNCATED: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc";
+    const COMPLETE: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789";
+
+    async fn bytes_error(client: &reqwest::Client, url: String) -> reqwest::Error {
+        client
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn test_transient_errors_are_classified_retryable() {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let connect_err = client
+            .get(format!("http://{closed_addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(is_transient(&connect_err), "connect: {connect_err:?}");
+
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                held.push(stream);
+            }
+        });
+        let timeout_err = client
+            .get(format!("http://{silent_addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(timeout_err.is_timeout());
+        assert!(is_transient(&timeout_err), "timeout: {timeout_err:?}");
+
+        let (addr, _) = scripted_server(vec![TRUNCATED]).await;
+        let truncated_err = bytes_error(&client, format!("http://{addr}/")).await;
+        assert!(is_transient(&truncated_err), "truncated: {truncated_err:?}");
+
+        let (addr, _) = scripted_server(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        ])
+        .await;
+        let gzip_err = bytes_error(&client, format!("http://{addr}/")).await;
+        assert!(is_transient(&gzip_err), "gzip: {gzip_err:?}");
+    }
+
+    #[tokio::test]
+    async fn test_deterministic_errors_are_not_retryable() {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::limited(1))
+            .build()
+            .unwrap();
+
+        let builder_err = client.get("not a url").send().await.unwrap_err();
+        assert!(builder_err.is_builder());
+        assert!(!is_transient(&builder_err));
+
+        let (addr, _) = scripted_server(vec![
+            b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n",
+        ])
+        .await;
+        let redirect_err = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(redirect_err.is_redirect());
+        assert!(!is_transient(&redirect_err));
+    }
+
+    fn plain_fetch() -> FetchService {
+        let cache = CacheService::new(4096, 1, None, false).unwrap();
+        FetchService::new(
+            reqwest::Client::builder().build().unwrap(),
+            None,
+            cache,
+            "test-ua".to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_truncated_body_is_retried_once_and_succeeds() {
+        let (addr, hits) = scripted_server(vec![TRUNCATED, COMPLETE]).await;
+        let body = plain_fetch()
+            .fetch_raw_uncached(&format!("http://{addr}/"))
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"0123456789");
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn test_persistent_transient_failure_retries_only_once() {
+        let (addr, hits) = scripted_server(vec![TRUNCATED]).await;
+        let result = plain_fetch()
+            .fetch_raw_uncached(&format!("http://{addr}/"))
+            .await;
+        assert!(matches!(result, Err(AppError::Internal(_))));
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn test_status_responses_are_not_retried() {
+        let (addr, hits) = scripted_server(vec![
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            COMPLETE,
+        ])
+        .await;
+        let result = plain_fetch()
+            .fetch_raw_uncached(&format!("http://{addr}/"))
+            .await;
+        assert!(matches!(
+            result,
+            Err(AppError::Upstream { status, .. }) if status == StatusCode::SERVICE_UNAVAILABLE
+        ));
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 }

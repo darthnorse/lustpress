@@ -33,7 +33,8 @@ fn base_client_builder(
         .connect_timeout(Duration::from_secs(config.upstream_connect_timeout_secs))
         .timeout(Duration::from_secs(config.upstream_timeout_secs))
         .redirect(reqwest::redirect::Policy::limited(5))
-        .pool_idle_timeout(Duration::from_secs(30))
+        // The SSL-inspecting firewall can stall a pooled connection reused after ~20 s idle.
+        .pool_idle_timeout(Duration::from_secs(5))
         .tcp_keepalive(Duration::from_secs(60))
         .gzip(true)
         .deflate(true)
