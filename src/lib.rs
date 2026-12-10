@@ -17,6 +17,7 @@ pub mod config;
 pub mod error;
 pub mod fetch;
 pub mod graphql;
+pub mod media;
 pub mod metrics;
 pub mod model;
 pub mod providers;

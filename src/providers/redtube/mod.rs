@@ -21,10 +21,14 @@ pub struct SearchQuery {
 pub async fn fetch_get(state: &AppState, id: &str) -> Result<VideoResponse, AppError> {
     let url = format!("https://www.redtube.com/{}", id.trim_start_matches('/'));
     let cache_key = format!("v2:video:{url}");
-    state
-        .fetch
-        .fetch_parsed(&cache_key, &url, parse::parse_redtube_get)
-        .await
+    crate::media::fetch_get_with_remote_hls(
+        &state.fetch,
+        &cache_key,
+        &url,
+        "https://www.redtube.com",
+        parse::parse_redtube_get,
+    )
+    .await
 }
 
 pub async fn fetch_search(

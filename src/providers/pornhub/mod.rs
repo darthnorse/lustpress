@@ -23,7 +23,11 @@ pub async fn fetch_get(state: &AppState, id: &str) -> Result<VideoResponse, AppE
     let cache_key = format!("v2:video:{url}");
     state
         .fetch
-        .fetch_parsed(&cache_key, &url, parse::parse_pornhub_get)
+        .fetch_parsed(&cache_key, &url, |b| {
+            let mut res = parse::parse_pornhub_get(b)?;
+            res.assets.extend(crate::media::page_hls(b));
+            Ok(res)
+        })
         .await
 }
 

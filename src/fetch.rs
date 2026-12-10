@@ -473,6 +473,17 @@ impl FetchService {
         Ok(parsed)
     }
 
+    pub async fn cached<T: serde::de::DeserializeOwned>(&self, cache_key: &str) -> Option<T> {
+        let bytes = self.cache.get(cache_key).await?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub async fn store<T: serde::Serialize>(&self, cache_key: &str, value: &T) {
+        if let Ok(bytes) = serde_json::to_vec(value) {
+            self.cache.set(cache_key, &bytes).await;
+        }
+    }
+
     pub async fn fetch_body(&self, url: &str) -> Result<Vec<u8>, AppError> {
         if let Some(cached) = self.cache.get(url).await {
             return Ok(cached);

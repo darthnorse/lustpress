@@ -468,7 +468,9 @@ mod tests {
         assert_eq!(res.assets[0], "https://www.xnxx.com/embedframe/ueitkthc9d5");
         assert_eq!(
             res.assets.last().map(String::as_str),
-            Some("https://hls-cdn77.xnxx-cdn.com/3f12ce2c-a241-49bc-ab21-d3be18fda471/0/hls.m3u8?secure=abc==,1796514126")
+            Some(
+                "https://hls-cdn77.xnxx-cdn.com/3f12ce2c-a241-49bc-ab21-d3be18fda471/0/hls.m3u8?secure=abc==,1796514126"
+            )
         );
     }
 

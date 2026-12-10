@@ -513,7 +513,9 @@ mod tests {
         );
         assert_eq!(
             res.assets.last().map(String::as_str),
-            Some("https://hls-cdn77.xvideos-cdn.com/99a9dc16-3e19-4c51-b5c4-2509755606aa/6/hls.m3u8?secure=abc==,1796514126")
+            Some(
+                "https://hls-cdn77.xvideos-cdn.com/99a9dc16-3e19-4c51-b5c4-2509755606aa/6/hls.m3u8?secure=abc==,1796514126"
+            )
         );
     }
 
