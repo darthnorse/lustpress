@@ -3,7 +3,7 @@ pub mod parse;
 use crate::error::{AppError, SafeQuery};
 use crate::model::{CategoriesResponse, SearchResponse, VideoResponse};
 use crate::providers::listing::{
-    IdPageQuery, PageQuery, empty_on_not_found, fetch_list, is_valid_path_id, parse_page,
+    IdPageQuery, PageQuery, empty_on_not_found, fetch_list, is_valid_path_id, parse_page, with_page,
 };
 use crate::state::AppState;
 use crate::util::{encode_query, is_valid_id};
@@ -26,16 +26,6 @@ pub struct SearchQuery {
 
 pub fn build_redtube_url(id: &str) -> String {
     format!("{BASE_URL}/{}", id.trim_start_matches('/'))
-}
-
-fn with_page(url: String, page: u32) -> String {
-    if page <= 1 {
-        url
-    } else if url.contains('?') {
-        format!("{url}&page={page}")
-    } else {
-        format!("{url}?page={page}")
-    }
 }
 
 fn front_url(page: u32) -> String {

@@ -32,6 +32,16 @@ pub fn paged(first: String, page: u32) -> String {
     }
 }
 
+pub fn with_page(url: String, page: u32) -> String {
+    if page <= 1 {
+        url
+    } else if url.contains('?') {
+        format!("{url}&page={page}")
+    } else {
+        format!("{url}?page={page}")
+    }
+}
+
 pub fn previous_month(today: NaiveDate) -> String {
     if today.month() == 1 {
         format!("{}-12", today.year() - 1)
@@ -214,6 +224,19 @@ mod tests {
     fn paged_adds_a_zero_based_page_after_the_first() {
         assert_eq!(paged("https://x/best".to_string(), 1), "https://x/best");
         assert_eq!(paged("https://x/best".to_string(), 3), "https://x/best/2");
+    }
+
+    #[test]
+    fn with_page_adds_a_page_parameter_after_the_first() {
+        assert_eq!(with_page("https://x/a/".to_string(), 1), "https://x/a/");
+        assert_eq!(
+            with_page("https://x/a/".to_string(), 2),
+            "https://x/a/?page=2"
+        );
+        assert_eq!(
+            with_page("https://x/?q=k".to_string(), 3),
+            "https://x/?q=k&page=3"
+        );
     }
 
     #[test]

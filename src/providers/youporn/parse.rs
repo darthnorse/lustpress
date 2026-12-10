@@ -1,10 +1,16 @@
+use super::{BASE_URL, KINDS, build_youporn_url};
 use crate::error::AppError;
-use crate::model::{SearchItem, SearchResponse, VideoDetails, VideoResponse};
-use crate::util::{
-    elem_first, second_to_minute, select_all, select_first, slice_before_footer, slice_head_meta,
-    slice_list_window, slice_tag_window, static_selector,
+use crate::model::{
+    CategoriesResponse, Category, SearchItem, SearchResponse, Uploader, VideoDetails, VideoResponse,
 };
-use scraper::{Html, Selector};
+use crate::providers::listing::is_valid_path_id;
+use crate::util::{
+    absent, elem_all, elem_first, is_valid_id, long_date, second_to_minute, select_all,
+    select_first, slice_before_footer, slice_head_meta, slice_list_window, slice_tag_window,
+    static_selector, text_of,
+};
+use scraper::{ElementRef, Html, Selector};
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 static SEL_CANONICAL: LazyLock<Option<Selector>> =
@@ -23,24 +29,49 @@ static SEL_RATING: LazyLock<Option<Selector>> =
     LazyLock::new(|| static_selector("span.tm_rating_percent"));
 static SEL_TAGS: LazyLock<Option<Selector>> = LazyLock::new(|| {
     static_selector(
-        "div.js_scrollableContent a.bubble-porntag, a[data-espnode='category_tag'], a[data-espnode='porntag_tag']",
+        "div.videoTags a.bubble-porntag[href^='/category/'], div.videoTags a.bubble-porntag[href^='/porntags/']",
     )
 });
 static SEL_MODELS: LazyLock<Option<Selector>> =
     LazyLock::new(|| static_selector("#metaDataPornstarInfo a.tm_pornstar_link span"));
+static SEL_UPLOADER: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("div.submitByLink > a[href]"));
 
-static SEL_SEARCH_CARDS: LazyLock<Option<Selector>> =
-    LazyLock::new(|| static_selector("article.video-box.pc"));
-static SEL_SEARCH_LINK: LazyLock<Option<Selector>> =
-    LazyLock::new(|| static_selector("a.tm_video_link"));
-static SEL_SEARCH_TITLE: LazyLock<Option<Selector>> =
+static SEL_CARD: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("article.video-box"));
+static SEL_CARD_LINK: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("a.tm_video_link[href]"));
+static SEL_CARD_TITLE: LazyLock<Option<Selector>> =
     LazyLock::new(|| static_selector("a.tm_video_title span"));
-static SEL_SEARCH_IMG: LazyLock<Option<Selector>> =
+static SEL_CARD_IMG: LazyLock<Option<Selector>> =
     LazyLock::new(|| static_selector("img.thumb-image"));
-static SEL_SEARCH_DURATION: LazyLock<Option<Selector>> =
-    LazyLock::new(|| static_selector("div.tm_video_duration span"));
-static SEL_SEARCH_VIEWS: LazyLock<Option<Selector>> =
-    LazyLock::new(|| static_selector(".view-rating-container .info-views"));
+static SEL_CARD_DURATION: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector(".tm_video_duration"));
+static SEL_CARD_STATS: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector(".view-rating-container span.info-views"));
+
+static SEL_CATEGORY: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("div#categoryBoxWrapperAll a.categoryBox[href]"));
+static SEL_CATEGORY_NAME: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("p.tm_category_title"));
+static SEL_CATEGORY_IMG: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("img[alt]"));
+
+const YP_LIST_STARTS: &[&str] = &["<article class=\"video-box"];
+
+const YP_LIST_ENDS: &[&str] = &[
+    "id=\"pagination\"",
+    "data-testid=\"related_channels_section\"",
+    "class=\"js_related_channels",
+    "class=\"js_pornstar_search_results",
+    "class=\"js_related_pornstars",
+    "id=\"categoryBoxWrapper\"",
+    "class=\"related-searches",
+    "id=\"wlCommentingSystemApp\"",
+    "<footer",
+    "id=\"footer\"",
+];
+
+const CATEGORY_PREFIX: &str = "/category/";
 
 fn slice_youporn_get_head(html: &str) -> Option<&str> {
     slice_head_meta(
@@ -58,122 +89,124 @@ fn slice_youporn_get_details(html: &str) -> Option<&str> {
     slice_tag_window(
         html,
         &[
-            "js_scrollableContent",
+            "class=\"videoTags\"",
             "tm_rating_percent",
             "tm_infoValue",
+            "submitByLink",
             "publishedDate",
             "metaDataPornstarInfo",
         ],
         &[
+            "id=\"relatedVideosWrapper\"",
             "<article class=\"video-box",
-            "id=\"relatedVideos\"",
-            "id=\"comments\"",
+            "id=\"wlCommentingSystemApp\"",
             "<footer",
             "id=\"footer\"",
         ],
     )
 }
 
-pub(crate) fn slice_youporn_search(html: &str) -> &str {
-    slice_list_window(
-        html,
-        &["<article class=\"video-box", "class=\"video-box pc"],
-        &[
-            "id=\"pagination\"",
-            "class=\"pagination",
-            "<footer",
-            "id=\"footer\"",
-        ],
-    )
+/// Slices a listing page from its first video card to the pagination, leaving out the
+/// related channel, pornstar, category and search rows, comments and the footer.
+pub(crate) fn slice_youporn_list(html: &str) -> &str {
+    slice_list_window(slice_before_footer(html), YP_LIST_STARTS, YP_LIST_ENDS)
 }
 
-fn extract_youporn_get(head_doc: &Html, details_doc: &Html) -> VideoResponse {
-    let link = select_first(head_doc, &SEL_CANONICAL)
+fn meta_content(doc: &Html, sel: &Option<Selector>) -> Option<String> {
+    select_first(doc, sel)
+        .and_then(|el| el.value().attr("content"))
+        .and_then(absent)
+}
+
+fn site_path(href: &str) -> &str {
+    href.strip_prefix(BASE_URL).unwrap_or(href)
+}
+
+/// The numeric id of a `/watch/{id}/` or `/watch/{id}/{slug}/` link. Older videos carry a
+/// `data-video-id` that differs from it, so the link is the only reliable source.
+fn video_id(href: &str) -> Option<String> {
+    let id = site_path(href).strip_prefix("/watch/")?.split('/').next()?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_string())
+}
+
+fn embed_url(id: &str) -> String {
+    format!("{BASE_URL}/embed/{id}/")
+}
+
+fn extract_uploader(doc: &Html) -> Option<Uploader> {
+    let link = select_first(doc, &SEL_UPLOADER)?;
+    let id = site_path(link.value().attr("href")?).trim_matches('/');
+    if !is_valid_path_id(id, KINDS) {
+        return None;
+    }
+    Some(Uploader {
+        name: text_of(link)?,
+        id: id.to_string(),
+    })
+}
+
+fn extract_models(doc: &Html) -> Vec<String> {
+    let mut models: Vec<String> = Vec::new();
+    for el in select_all(doc, &SEL_MODELS) {
+        let Some(name) = absent(el.text().collect::<String>().trim().trim_end_matches(',')) else {
+            continue;
+        };
+        if !models.contains(&name) {
+            models.push(name);
+        }
+    }
+    models
+}
+
+fn extract_youporn_get(head_doc: &Html, details_doc: &Html) -> Option<VideoResponse> {
+    let id = select_first(head_doc, &SEL_CANONICAL)
         .and_then(|el| el.value().attr("href"))
-        .unwrap_or("None")
-        .to_string();
+        .and_then(video_id)?;
+    let title = meta_content(head_doc, &SEL_OG_TITLE)?;
+    let image = meta_content(head_doc, &SEL_OG_IMAGE);
 
-    let id = link
-        .replace("https://www.youporn.com/watch/", "")
-        .trim_end_matches('/')
-        .to_string();
+    let duration = meta_content(head_doc, &SEL_OG_DURATION)
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(second_to_minute);
 
-    let title = select_first(head_doc, &SEL_OG_TITLE)
-        .and_then(|el| el.value().attr("content"))
-        .unwrap_or("None")
-        .trim()
-        .to_string();
-
-    let image = select_first(head_doc, &SEL_OG_IMAGE)
-        .and_then(|el| el.value().attr("content"))
-        .unwrap_or("None")
-        .to_string();
-
-    let duration_sec: u64 = select_first(head_doc, &SEL_OG_DURATION)
-        .and_then(|el| el.value().attr("content"))
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    let duration = second_to_minute(duration_sec);
-
-    let publish = select_first(details_doc, &SEL_PUBLISH)
-        .map(|el| {
-            el.text()
-                .collect::<String>()
-                .replace("Published on", "")
-                .trim()
-                .to_string()
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "None".to_string());
-
-    let views = select_first(details_doc, &SEL_VIEWS)
-        .map(|el| el.text().collect::<String>().trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "0".to_string());
+    let uploaded = select_first(details_doc, &SEL_PUBLISH)
+        .and_then(text_of)
+        .and_then(|t| absent(t.trim_start_matches("Published on")))
+        .map(|t| long_date(&t).unwrap_or(t));
 
     let rating = select_first(details_doc, &SEL_RATING)
-        .map(|el| el.text().collect::<String>().trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "0".to_string());
+        .and_then(text_of)
+        .filter(|r| r.ends_with('%'));
 
-    let video = format!("https://www.youporn.com/embed/{id}");
-
-    let tags: Vec<String> = select_all(details_doc, &SEL_TAGS)
-        .map(|el| el.text().collect::<String>().trim().to_string())
-        .filter(|s| !s.is_empty())
+    let tags = select_all(details_doc, &SEL_TAGS)
+        .filter_map(text_of)
         .collect();
 
-    let models: Vec<String> = select_all(details_doc, &SEL_MODELS)
-        .map(|el| {
-            el.text()
-                .collect::<String>()
-                .replace(',', "")
-                .trim()
-                .to_string()
-        })
-        .filter(|s| !s.is_empty())
+    let assets: Vec<String> = [Some(embed_url(&id)), image.clone()]
+        .into_iter()
+        .flatten()
         .collect();
 
-    VideoResponse {
+    Some(VideoResponse {
         success: true,
         data: VideoDetails {
             title,
-            id,
-            image: Some(image.clone()),
-            duration: Some(duration),
-            views: Some(views),
-            rating: Some(rating),
-            uploaded: Some(publish),
-            upvoted: Some("None".to_string()),
-            downvoted: Some("None".to_string()),
+            image,
+            duration,
+            views: select_first(details_doc, &SEL_VIEWS).and_then(text_of),
+            rating,
+            uploaded,
+            upvoted: None,
+            downvoted: None,
             channel: None,
-            uploader: None,
-            models,
+            uploader: extract_uploader(details_doc),
+            models: extract_models(details_doc),
             tags,
+            id: id.clone(),
         },
-        source: link,
-        assets: vec![video, image],
-    }
+        source: build_youporn_url(&id),
+        assets,
+    })
 }
 
 pub fn parse_youporn_get(body: &[u8]) -> Result<VideoResponse, AppError> {
@@ -185,103 +218,154 @@ pub fn parse_youporn_get(body: &[u8]) -> Result<VideoResponse, AppError> {
     ) {
         let head_doc = Html::parse_document(head_slice);
         let details_doc = Html::parse_document(details_slice);
-        let raw = extract_youporn_get(&head_doc, &details_doc);
+        let res = extract_youporn_get(&head_doc, &details_doc);
         drop(head_doc);
         drop(details_doc);
 
-        if raw.data.id != "None" && raw.data.title != "None" {
-            if raw.data.id.contains("video-inactive") || raw.source.contains("video-inactive") {
-                return Err(AppError::Scraper("Video not found or inactive".to_string()));
-            }
-            return Ok(raw);
+        if let Some(res) = res {
+            return Ok(res);
         }
     }
 
     let document = Html::parse_document(slice_before_footer(&html_str));
-    let raw = extract_youporn_get(&document, &document);
-    if raw.data.id.contains("video-inactive")
-        || raw.data.title == "None"
-        || raw.source.contains("video-inactive")
-    {
-        return Err(AppError::Scraper("Video not found or inactive".to_string()));
-    }
-    Ok(raw)
+    extract_youporn_get(&document, &document)
+        .ok_or_else(|| AppError::Scraper("Video not found or inactive".to_string()))
 }
 
-fn extract_youporn_search_items(document: &Html) -> Vec<SearchItem> {
-    let mut items = Vec::new();
+fn card_image(card: &ElementRef<'_>) -> Option<String> {
+    let img = elem_first(card, &SEL_CARD_IMG)?;
+    ["data-src", "data-poster", "src"]
+        .into_iter()
+        .filter_map(|attr| img.value().attr(attr))
+        .find(|src| src.starts_with("http"))
+        .and_then(absent)
+}
 
-    for el in select_all(document, &SEL_SEARCH_CARDS) {
-        let link_rel = elem_first(&el, &SEL_SEARCH_LINK)
-            .and_then(|a| a.value().attr("href"))
-            .unwrap_or_default();
+fn card_stats(card: &ElementRef<'_>) -> (Option<String>, Option<String>) {
+    let (mut views, mut rating) = (None, None);
+    for stat in elem_all(card, &SEL_CARD_STATS).filter_map(text_of) {
+        let Some(value) = absent(
+            stat.trim_start_matches("Views:")
+                .trim_start_matches("Rating:"),
+        ) else {
+            continue;
+        };
+        if value.ends_with('%') {
+            rating.get_or_insert(value);
+        } else {
+            views.get_or_insert(value);
+        }
+    }
+    (views, rating)
+}
 
-        let id = link_rel.split('/').nth(2).unwrap_or_default().to_string();
+fn extract_card(card: ElementRef<'_>) -> Option<SearchItem> {
+    let id = elem_first(&card, &SEL_CARD_LINK)
+        .and_then(|a| a.value().attr("href"))
+        .and_then(video_id)?;
 
-        let title = elem_first(&el, &SEL_SEARCH_TITLE)
-            .map(|t| t.text().collect::<String>().trim().to_string());
-
-        let image = elem_first(&el, &SEL_SEARCH_IMG)
-            .and_then(|img| {
-                img.value()
-                    .attr("data-src")
-                    .or_else(|| img.value().attr("data-poster"))
-                    .or_else(|| img.value().attr("src"))
-            })
-            .map(|s| s.to_string());
-
-        let duration = elem_first(&el, &SEL_SEARCH_DURATION)
-            .map(|t| t.text().collect::<String>().trim().to_string());
-
-        let views = elem_first(&el, &SEL_SEARCH_VIEWS)
-            .map(|t| {
-                let txt = t.text().collect::<String>();
-                txt.replace("Views:", "")
-                    .replace("views:", "")
-                    .trim()
-                    .to_string()
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "None".to_string());
-
-        let video = format!("https://www.youporn.com/embed/{id}");
-
-        items.push(SearchItem {
-            link: format!("https://www.youporn.com{link_rel}"),
-            id,
-            title,
-            image,
-            duration,
-            rating: None,
-            views: Some(views),
-            uploader: None,
-            video: Some(video),
+    let title = elem_first(&card, &SEL_CARD_TITLE)
+        .and_then(text_of)
+        .or_else(|| {
+            elem_first(&card, &SEL_CARD_IMG)
+                .and_then(|img| img.value().attr("alt"))
+                .and_then(absent)
         });
-    }
+    let (views, rating) = card_stats(&card);
 
-    items
+    Some(SearchItem {
+        link: build_youporn_url(&id),
+        title,
+        image: card_image(&card),
+        duration: elem_first(&card, &SEL_CARD_DURATION).and_then(text_of),
+        rating,
+        views,
+        uploader: None,
+        video: Some(embed_url(&id)),
+        id,
+    })
 }
 
-pub fn parse_youporn_search(body: &[u8], url: &str) -> Result<SearchResponse, AppError> {
+fn extract_list(html_str: &str) -> Vec<SearchItem> {
+    let document = Html::parse_document(slice_youporn_list(html_str));
+    let mut seen = HashSet::new();
+    select_all(&document, &SEL_CARD)
+        .filter_map(extract_card)
+        .filter(|item| seen.insert(item.id.clone()))
+        .collect()
+}
+
+pub fn parse_youporn_list(body: &[u8], url: &str) -> Result<SearchResponse, AppError> {
     let html_str = String::from_utf8_lossy(body);
-    let sliced = slice_youporn_search(&html_str);
-    let mut items = {
-        let document = Html::parse_document(sliced);
-        extract_youporn_search_items(&document)
-    };
-
-    if items.is_empty() && sliced.len() < html_str.len() {
-        let full_doc = Html::parse_document(&html_str);
-        items = extract_youporn_search_items(&full_doc);
-    }
-
-    if items.is_empty() {
-        return Err(AppError::Scraper("No result found".to_string()));
-    }
-
     Ok(SearchResponse {
         success: true,
-        data: items,
+        data: extract_list(&html_str),
+        source: url.to_string(),
+    })
+}
+
+pub fn parse_youporn_related(body: &[u8], url: &str) -> Result<SearchResponse, AppError> {
+    let res = parse_youporn_list(body, url)?;
+    if res.data.is_empty() {
+        return Err(AppError::Scraper("No result found".to_string()));
+    }
+    Ok(res)
+}
+
+fn category_name(link: &ElementRef<'_>) -> Option<String> {
+    elem_first(link, &SEL_CATEGORY_NAME)
+        .and_then(|p| {
+            absent(
+                &p.children()
+                    .filter_map(|node| node.value().as_text().map(|t| t.to_string()))
+                    .collect::<String>(),
+            )
+        })
+        .or_else(|| {
+            elem_first(link, &SEL_CATEGORY_IMG)
+                .and_then(|img| img.value().attr("alt"))
+                .and_then(absent)
+        })
+}
+
+fn extract_category(link: ElementRef<'_>) -> Option<Category> {
+    let id = link
+        .value()
+        .attr("href")?
+        .strip_prefix(CATEGORY_PREFIX)?
+        .trim_matches('/');
+    if !is_valid_id(id) {
+        return None;
+    }
+    Some(Category {
+        id: id.to_string(),
+        name: category_name(&link)?,
+    })
+}
+
+pub fn parse_youporn_categories(body: &[u8], url: &str) -> Result<CategoriesResponse, AppError> {
+    let html_str = String::from_utf8_lossy(body);
+    let sliced = slice_list_window(
+        &html_str,
+        &["id=\"categoryBoxWrapperAll\""],
+        &["class=\"countries-list", "<footer"],
+    );
+    let mut seen = HashSet::new();
+    let data: Vec<Category> = {
+        let document = Html::parse_document(sliced);
+        select_all(&document, &SEL_CATEGORY)
+            .filter_map(extract_category)
+            .filter(|c| seen.insert(c.id.clone()))
+            .collect()
+    };
+
+    if data.is_empty() {
+        return Err(AppError::Scraper("No categories found".to_string()));
+    }
+
+    Ok(CategoriesResponse {
+        success: true,
+        data,
         source: url.to_string(),
     })
 }
@@ -289,6 +373,9 @@ pub fn parse_youporn_search(body: &[u8], url: &str) -> Result<SearchResponse, Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::listing::is_valid_path_id;
+    use crate::providers::test_support::assert_no_none;
+    use crate::providers::youporn::{KINDS, build_youporn_url};
 
     #[test]
     fn test_youporn_static_selectors_compile() {
@@ -301,100 +388,540 @@ mod tests {
         assert!(SEL_RATING.is_some());
         assert!(SEL_TAGS.is_some());
         assert!(SEL_MODELS.is_some());
-        assert!(SEL_SEARCH_CARDS.is_some());
-        assert!(SEL_SEARCH_LINK.is_some());
-        assert!(SEL_SEARCH_TITLE.is_some());
-        assert!(SEL_SEARCH_IMG.is_some());
-        assert!(SEL_SEARCH_DURATION.is_some());
-        assert!(SEL_SEARCH_VIEWS.is_some());
+        assert!(SEL_UPLOADER.is_some());
+        assert!(SEL_CARD.is_some());
+        assert!(SEL_CARD_LINK.is_some());
+        assert!(SEL_CARD_TITLE.is_some());
+        assert!(SEL_CARD_IMG.is_some());
+        assert!(SEL_CARD_DURATION.is_some());
+        assert!(SEL_CARD_STATS.is_some());
+        assert!(SEL_CATEGORY.is_some());
+        assert!(SEL_CATEGORY_NAME.is_some());
+        assert!(SEL_CATEGORY_IMG.is_some());
     }
 
-    const YOUPORN_GET_HTML: &str = r##"<!DOCTYPE html>
+    fn assert_list_items(res: &SearchResponse) {
+        assert!(!res.data.is_empty());
+        for item in &res.data {
+            assert!(!item.id.starts_with('/'), "{}", item.id);
+            assert!(crate::util::is_valid_id(&item.id), "{}", item.id);
+            assert_eq!(build_youporn_url(&item.id), item.link);
+            assert!(item.title.as_deref().is_some_and(|t| !t.is_empty()));
+            assert!(
+                item.image
+                    .as_deref()
+                    .is_some_and(|i| i.starts_with("https://"))
+            );
+        }
+        assert_no_none(&serde_json::to_value(res).unwrap());
+    }
+
+    fn ids(res: &SearchResponse) -> Vec<&str> {
+        res.data.iter().map(|i| i.id.as_str()).collect()
+    }
+
+    const YP_HEADER: &str = r##"<header>
+<div class="list_el trendingSearch scrollButtons js_links_carousel_row">
+    <ul id="trendingSearchesCnt" class="buttonsScrollableList">
+        <li><a class="button bubble-button bubble-porntag" href="/porntags/lesbian-stepmom/">lesbian stepmom</a></li>
+    </ul>
+</div>
+<div class="js_scrollableContent list-container"><a class="button bubble-porntag" href="/porntags/header-tag/">header tag</a></div>
+</header>"##;
+
+    const YP_GET_HTML: &str = r##"<!DOCTYPE html>
 <html>
 <head>
-    <link rel="canonical" href="https://www.youporn.com/watch/190798561/" />
-    <meta property="og:title" content="&quot;Fuck me Hard while your Wife is away!&quot; - Busty Blonde neighbor girl is slutty as hell (Polly Yangs)" />
-    <meta property="og:image" content="https://fi1-ph.ypncdn.com/videos/202409/15/457805241/original/0.jpg" />
-    <meta property="video:duration" content="2074" />
+    <script>var head_bloat = 1;</script>
+    <link rel="canonical" href="https://www.youporn.com/watch/189700021/" />
+    <meta property="og:title" content="Behind the Scenes! Real life making Porn! &amp; Mom" />
+    <meta property="og:image" content="https://fi1-ph.ypncdn.com/videos/202406/28/454465551/original/(m=eaSaaTbWx)(mh=fJnqx9ghxBCaiyT7)0.jpg" />
+    <meta property="video:duration" content="2138" />
 </head>
 <body>
-    <span class="publishedDate">Published on December 9, 2024</span>
-    <span class="infoValue tm_infoValue" data-testid="video-view-count">2.6M</span>
-    <span class="tm_rating_percent" data-testid="video-rating-percent">86%</span>
-    <div id="metaDataPornstarInfo"><a class="tm_pornstar_link" href="/pornstar/polly-yangs/"><span>Polly Yangs,</span></a></div>
-    <div class="js_scrollableContent list-container">
-        <a class="button bubble-button bubble-porntag categories-tags tm_carousel_tag" data-espnode="category_tag" href="/category/bigtits/">Big Tits</a>
-        <a class="button bubble-button bubble-porntag" href="/porntags/cum-in-mouth/">cum in mouth</a>
+YP_HEADER
+<div class="main_content tm_main_content" id="mainContent">
+<div id="watch-container" class='container tm_container ' data-video-id="189700021">
+<div class="videoTags" data-plw="plw_watch_page_tags">
+    <div class="js_tags_carousel video-tags-carousel buttonsList">
+        <div class="js_categoriesWrapper tm_categoriesWrapper list_el" data-testid="categories-pills-wrapper">
+            <div class="js_scrollableContent list-container clearfix">
+                <a class="button bubble-button bubble-porntag tm_carousel_tag" href="/pornstar/arty-cheys/">
+                    Arty Cheys
+                </a>
+                <a class="button bubble-button bubble-porntag categories-tags tm_carousel_tag" href="/category/teens/">18-25</a>
+                <a class="button bubble-button bubble-porntag categories-tags tm_carousel_tag" href="/category/anal/">Anal</a>
+                <a class="button bubble-button bubble-porntag tm_carousel_tag" href="/porntags/huge-cock/">huge cock</a>
+            </div>
+        </div>
     </div>
-    <footer role="contentinfo"><ins class="adsbytrafficjunky">TrafficJunky Footer Ad</ins></footer>
+</div>
+<div class="watch-metadata">
+    <h1 class="videoTitle tm_videoTitle">Behind the Scenes! Real life making Porn! &amp; Mom</h1>
+    <div id="js_videoLikeDislikeWrapper" class="action-section tm_action-section" data-video-id="189700021">
+        <div class="feature-action"><span class="tm_rating_percent" data-testid="video-rating-percent">82%</span></div>
+        <div class="feature-action feature-actionViews">
+            <i class="icon-pink-eye"></i> <span class="infoValue tm_infoValue" data-testid="video-view-count">385K</span> <span class="infoViews">Views</span>
+        </div>
+    </div>
+    <div class="video-uploaderInfoWrapper" data-testid="watch-uploader-info">
+        <div id="va-section">
+            <div class="user-avatar-wrapper"><a href="/pornstar/oksana-katysheva/"><img class="userAvatar" alt="User Avatar" src="https://ei.phncdn.com/a.jpg"/></a></div>
+            <div class="va-info-text">
+                <div class="submitByLink">
+                    <a href="/pornstar/oksana-katysheva/">Oksana Katysheva</a>
+                    <span class="verified-wrapper"><i class="icon icon-verified-check" title="Verified Amateur Content"></i></span>
+                </div>
+                <div class="subscribersInfo">
+                    <div class="publishedDate"><span class="publishedDate">Published on July 13, 2024</span></div>
+                    <div class="video_views_info"><span>Featured 2 years ago</span></div>
+                </div>
+            </div>
+        </div>
+        <div class="suggest-pornstars-wrapper">
+            <p>Pornstars:</p>
+            <div id="metaDataPornstarInfo"><div class="pornstarsInfo"><div class="title-wrapper">
+                <a href="/pornstar/arty-cheys/" class="metaDataPornstarLink tm_pornstar_link"><span>Arty Cheys, </span></a>
+                <a href="/pornstar/nicole-murkovski/" class="metaDataPornstarLink tm_pornstar_link"><span>Nicole Murkovski, </span></a>
+                <a href="/pornstar/oksana-katysheva/" class="metaDataPornstarLink tm_pornstar_link"><span>Oksana Katysheva</span></a>
+            </div></div></div>
+        </div>
+    </div>
+</div>
+<div id="feature_tabs" class="feature-tabsWrapper">
+    <div class="js_tab_link feature-tab featureRelated active" data-content-id="relatedVideosWrapper" data-testid="related-videos-tab">Related Videos</div>
+</div>
+<div data-testid="related-videos-section">
+<div id="relatedVideosWrapper"  class="contentTab three-thumbs-row tm_relatedVideos">
+RELATED_CARDS
+</div>
+</div>
+<section id="wlCommentingSystemApp" class="wl_commenting_system_wrapper tm_commentingSystemApp">
+    <h2 class="title-text">ALL COMMENTS</h2>
+    COMMENT_CARD
+</section>
+</div>
+</div>
+<footer role="contentinfo"><ins class="adsbytrafficjunky">TrafficJunky Footer Ad</ins></footer>
 </body>
 </html>"##;
 
-    const YOUPORN_SEARCH_HTML: &str = r##"<!DOCTYPE html>
-<html><body>
-<article class="video-box pc js_video-box" data-video-id="205140451">
-    <a href="/watch/205140451/" class="tm_video_link">
-        <img class="thumb-image" data-src="https://fi1-ph.ypncdn.com/videos/202402/26/448712221/original/7.jpg" src="data:image/png;base64,AA==" />
-        <div class="tm_video_duration"><span>05:45</span></div>
+    const YP_CARD_PORNSTAR: &str = r##"<article class="video-box pc js_video-box js-pop"
+             data-video-id="189700021"
+             data-uploader-id="333081"
+             data-uploader-type="pornstar"
+             data-uploader-name="Oksana Katysheva"
+             aria-label="Behind the Scenes! Real life making Porn! Mom Anal Training!"
+             data-testid="video-box">
+    <div class="preloadLine"></div>
+    <a href="/watch/189700021/" data-testid="plw_video_thumbnail_link" class=" tm_video_link video-box-image js_video-box-url js-flipbookOn webm-videoPreview js-mediabook  gtm-event-thumb-click">
+        <div class="thumb-image-container js_thumb-img-video">
+            <img class="thumb-image js_lazy js-mediabook js-videoThumbWebm  js-videoPreview "
+                data-src="https://fi1-ph.ypncdn.com/videos/202406/28/454465551/original/(m=eafT8f)(mh=TF51NCYCnmjr9n7L)0.jpg"
+                src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAJCAQAAACRI2S5AAAAEElEQVR42mNkIAAYRxWAAQAG9gAKqv6+AwAAAABJRU5ErkJggg=="
+                alt="Behind the Scenes! Real life making Porn! Mom Anal Training!"
+                data-poster="https://fi1-ph.ypncdn.com/videos/202406/28/454465551/original/(m=eafT8f)(mh=TF51NCYCnmjr9n7L)0.jpg">
+        </div>
+        <div class="video-properties" aria-hidden="true">
+            <div class="video-duration tm_video_duration">
+                <span>
+
+    35:38
+</span>
+            </div>
+        </div>
     </a>
-    <a class="tm_video_title" href="/watch/205140451/"><span>Bundet en pige og sperm i hendes mund</span></a>
-    <div class="view-rating-container"><span class="info-views">Views: 855K</span></div>
-</article>
+    <div class="thumb-info-wrapper">
+        <div class="video-title-wrapper">
+            <a href="/watch/189700021/" class="video-title-text tm_video_title gtm-event-thumb-click">
+                <span>Behind the Scenes! Real life making Porn! Mom Anal Training!</span>
+            </a>
+        </div>
+        <div class="info-views-container block">
+            <div class="author-title-container"><a class="author-title-text " href="/pornstar/oksana-katysheva/">Oksana Katysheva</a></div>
+            <div class="performers-list"><a  class="channel-performer" href="/pornstar/arty-cheys/">Arty Cheys</a></div>
+        </div>
+        <div class="info-views-container">
+            <div class="view-rating-container">
+                <i class="icon-pink-eye" aria-hidden="true"></i> <span class='info-views'><span class="sr-only">Views: </span>385K</span>
+                <i class="icon-circle" aria-hidden="true"></i>
+                <i class="icon-pink-thumb-up" aria-hidden="true"></i> <span class='info-views'><span class="sr-only">Rating: </span>82%</span>
+            </div>
+        </div>
+    </div>
+</article>"##;
+
+    const YP_CARD_OLD: &str = r##"<article class="video-box pc js_video-box js-pop"
+             data-video-id="49944721"
+             data-uploader-type="amateur"
+             data-uploader-name="cosmicbroccoli"
+             data-testid="video-box">
+    <a href="/watch/17110457/short-haired-enby-pegs-husband-11min-of-28/" data-testid="plw_video_thumbnail_link" class=" tm_video_link video-box-image js_video-box-url">
+        <div class="thumb-image-container js_thumb-img-video">
+            <img class="thumb-image js_lazy"
+                data-src="https://fi1-ph.ypncdn.com/videos/202304/09/429186111/original/(m=eafT8f)(mh=Hd8fGWPGQuf2b2qe)4.jpg"
+                src="data:image/png;base64,iVBORw0KGgo="
+                alt="Short haired enby pegs husband &amp; more (11min of 28)">
+        </div>
+    </a>
+    <div class="thumb-info-wrapper">
+        <div class="info-views-container block">
+            <div class="author-title-container"><a class="author-title-text " href="https://www.youporn.com/amateur/cosmicbroccoli/">cosmicbroccoli</a></div>
+        </div>
+        <div class="info-views-container">
+            <div class="view-rating-container">
+                <i class="icon-pink-thumb-up" aria-hidden="true"></i> <span class='info-views'><span class="sr-only">Rating: </span>98%</span>
+                <i class="icon-pink-eye" aria-hidden="true"></i> <span class='info-views'><span class="sr-only">Views: </span>423K</span>
+            </div>
+        </div>
+    </div>
+</article>"##;
+
+    const YP_AD: &str = r##"<div class="video-box pc wbmlziwgkjay"><ins class='adsbytrafficjunky' data-site-id='30'></ins></div>
+<div class='e8-column'><div><ins class='adsbytrafficjunky' data-spot-id='2500812'></ins></div></div>"##;
+
+    const YP_CARD_ELSEWHERE: &str = r##"<article class="video-box pc js_video-box js-pop" data-video-id="999000111">
+    <a href="/watch/999000111/" class=" tm_video_link video-box-image"><img class="thumb-image" data-src="https://fi1-ph.ypncdn.com/elsewhere.jpg" alt="Not part of the listing"></a>
+</article>"##;
+
+    fn page(title: &str, cards: &str, after_list: &str) -> String {
+        format!(
+            r##"<!DOCTYPE html><html><head><script>var head_bloat = 1;</script></head><body>
+{YP_HEADER}
+<div class="main_content tm_main_content" id="mainContent">
+<div class="title-bar"><h2 class="title-text">{title}</h2></div>
+<div class="video_listing full-row-thumbs topRightPlace" data-testid="video_list">
+{YP_AD}
+{cards}
+</div>
+{after_list}
+<nav data-testid="pagination_navigation" id="pagination" class="tm_w_pagination" aria-label="Pagination">
+<a class="tm_pagination_link pagination_number_link" href="/?page=2">2</a>
+</nav>
+</div>
 <footer role="contentinfo"><ins class="adsbytrafficjunky">TrafficJunky Footer Ad</ins></footer>
-</body></html>"##;
+</body></html>"##
+        )
+    }
 
-    #[test]
-    fn test_parse_youporn_get_inactive_and_footer_slice() {
-        let head = slice_youporn_get_head(YOUPORN_GET_HTML).expect("head slice");
-        let details = slice_youporn_get_details(YOUPORN_GET_HTML).expect("details slice");
-        assert!(head.contains("190798561"));
-        assert!(details.contains("2.6M"));
-        assert!(!details.contains("TrafficJunky Footer Ad"));
+    fn get_html() -> String {
+        YP_GET_HTML
+            .replace("YP_HEADER", YP_HEADER)
+            .replace(
+                "RELATED_CARDS",
+                &format!("{YP_CARD_PORNSTAR}{YP_AD}{YP_CARD_OLD}"),
+            )
+            .replace("COMMENT_CARD", YP_CARD_ELSEWHERE)
+    }
 
-        let res = parse_youporn_get(YOUPORN_GET_HTML.as_bytes()).expect("YouPorn get should pass");
-        assert_eq!(res.data.id, "190798561");
-        assert_eq!(
-            res.data.title,
-            "\"Fuck me Hard while your Wife is away!\" - Busty Blonde neighbor girl is slutty as hell (Polly Yangs)"
-        );
-        assert_eq!(res.data.duration.as_deref(), Some("34min, 34sec"));
-        assert_eq!(res.data.views.as_deref(), Some("2.6M"));
-        assert_eq!(res.data.rating.as_deref(), Some("86%"));
-        assert_eq!(res.data.uploaded.as_deref(), Some("December 9, 2024"));
-        assert_eq!(res.data.models, vec!["Polly Yangs"]);
-        assert_eq!(res.data.tags, vec!["Big Tits", "cum in mouth"]);
-
-        let inactive = b"<link rel='canonical' href='https://www.youporn.com/watch/video-inactive/' /><meta property='og:title' content='Inactive' />";
-        let err = parse_youporn_get(inactive).unwrap_err();
-        assert!(matches!(err, AppError::Scraper(ref m) if m.contains("inactive")));
+    fn with_uploader(link: &str) -> String {
+        get_html().replace(
+            r#"<a href="/pornstar/oksana-katysheva/">Oksana Katysheva</a>"#,
+            link,
+        )
     }
 
     #[test]
-    fn test_parse_youporn_search_and_fallback() {
-        let url = "https://www.youporn.com/search/?query=teen";
-        let with_chrome =
-            YOUPORN_SEARCH_HTML.replace("<body>", "<body><header>Header Bloat</header>");
-        let pruned = slice_youporn_search(&with_chrome);
-        assert!(!pruned.contains("Header Bloat"));
+    fn test_parse_youporn_get_cleans_fields() {
+        let html = get_html();
+        let res = parse_youporn_get(html.as_bytes()).expect("YouPorn get should pass");
+        assert_eq!(res.data.id, "189700021");
+        assert_eq!(
+            res.data.title,
+            "Behind the Scenes! Real life making Porn! & Mom"
+        );
+        assert_eq!(res.data.duration.as_deref(), Some("35min, 38sec"));
+        assert_eq!(res.data.views.as_deref(), Some("385K"));
+        assert_eq!(res.data.rating.as_deref(), Some("82%"));
+        assert!(res.data.upvoted.is_none());
+        assert!(res.data.downvoted.is_none());
+        assert_eq!(res.data.uploaded.as_deref(), Some("2024-07-13"));
+        assert_eq!(res.data.tags, vec!["18-25", "Anal", "huge cock"]);
+        assert_eq!(
+            res.data.models,
+            vec!["Arty Cheys", "Nicole Murkovski", "Oksana Katysheva"]
+        );
+        let uploader = res.data.uploader.as_ref().expect("uploader");
+        assert_eq!(uploader.name, "Oksana Katysheva");
+        assert_eq!(uploader.id, "pornstar/oksana-katysheva");
+        assert!(is_valid_path_id(&uploader.id, KINDS));
+        assert_eq!(res.source, build_youporn_url("189700021"));
+        assert_eq!(
+            res.assets,
+            vec![
+                "https://www.youporn.com/embed/189700021/",
+                "https://fi1-ph.ypncdn.com/videos/202406/28/454465551/original/(m=eaSaaTbWx)(mh=fJnqx9ghxBCaiyT7)0.jpg"
+            ]
+        );
+        assert_no_none(&serde_json::to_value(&res).unwrap());
+    }
+
+    #[test]
+    fn test_parse_youporn_get_slug_canonical_gives_numeric_id() {
+        let html = get_html().replace(
+            "https://www.youporn.com/watch/189700021/",
+            "https://www.youporn.com/watch/17110457/short-haired-enby-pegs-husband/",
+        );
+        let res = parse_youporn_get(html.as_bytes()).expect("get");
+        assert_eq!(res.data.id, "17110457");
+        assert_eq!(res.source, build_youporn_url("17110457"));
+    }
+
+    #[test]
+    fn test_parse_youporn_get_uploader_kinds() {
+        for (link, name, id) in [
+            (
+                r#"<a href="/amateur/purepleasurex-ph/">Pure Pleasure</a>"#,
+                "Pure Pleasure",
+                "amateur/purepleasurex-ph",
+            ),
+            (
+                r#"<a href="/channel/futanari/">Futanari</a>"#,
+                "Futanari",
+                "channel/futanari",
+            ),
+            (
+                r#"<a href="https://www.youporn.com/amateur/cosmicbroccoli/">cosmicbroccoli</a>"#,
+                "cosmicbroccoli",
+                "amateur/cosmicbroccoli",
+            ),
+        ] {
+            let res = parse_youporn_get(with_uploader(link).as_bytes()).expect("get");
+            let uploader = res.data.uploader.expect(link);
+            assert_eq!(uploader.name, name);
+            assert_eq!(uploader.id, id);
+            assert!(is_valid_path_id(&uploader.id, KINDS));
+        }
+
+        for link in [
+            r#"<a href="/uservids/someone/">Someone</a>"#,
+            r#"<a href="https://landing.example.com/">Join</a>"#,
+            r#"<a href="/channel/futanari/"> </a>"#,
+            "",
+        ] {
+            let res = parse_youporn_get(with_uploader(link).as_bytes()).expect("get");
+            assert!(res.data.uploader.is_none(), "{link}");
+        }
+    }
+
+    #[test]
+    fn test_parse_youporn_get_with_sparse_details() {
+        let html = with_uploader("")
+            .replace("tm_infoValue", "removed")
+            .replace("tm_rating_percent", "removed")
+            .replace("class=\"publishedDate\"", "class=\"removed\"")
+            .replace("video:duration", "removed")
+            .replace("og:image", "removed")
+            .replace("metaDataPornstarInfo", "removed")
+            .replace("class=\"videoTags\"", "class=\"removed\"");
+        let res = parse_youporn_get(html.as_bytes()).expect("get");
+        assert!(res.data.uploader.is_none());
+        assert!(res.data.views.is_none());
+        assert!(res.data.rating.is_none());
+        assert!(res.data.uploaded.is_none());
+        assert!(res.data.duration.is_none());
+        assert!(res.data.image.is_none());
+        assert!(res.data.models.is_empty());
+        assert!(res.data.tags.is_empty());
+        assert_eq!(res.assets, vec!["https://www.youporn.com/embed/189700021/"]);
+        assert_no_none(&serde_json::to_value(&res).unwrap());
+    }
+
+    #[test]
+    fn test_parse_youporn_get_relative_date_stays() {
+        let html = get_html().replace("Published on July 13, 2024", "Published on 3 weeks ago");
+        let res = parse_youporn_get(html.as_bytes()).expect("get");
+        assert_eq!(res.data.uploaded.as_deref(), Some("3 weeks ago"));
+    }
+
+    #[test]
+    fn test_parse_youporn_get_without_video_is_an_error() {
+        let removed = get_html().replace(
+            "https://www.youporn.com/watch/189700021/",
+            "https://www.youporn.com/video-removed/",
+        );
+        assert!(matches!(
+            parse_youporn_get(removed.as_bytes()),
+            Err(AppError::Scraper(_))
+        ));
+        let inactive = b"<link rel='canonical' href='https://www.youporn.com/watch/video-inactive/' /><meta property='og:title' content='Inactive' />";
+        assert!(parse_youporn_get(inactive).is_err());
+        let no_title = get_html().replace("og:title", "removed");
+        assert!(parse_youporn_get(no_title.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn test_parse_youporn_newest_top_and_category_grids() {
+        let html = page(
+            "MOST RECENT VIDEOS",
+            &format!("{YP_CARD_PORNSTAR}{YP_CARD_OLD}"),
+            r##"<div class="title-bar"><h2 class="title-text">Related Categories</h2></div>
+<div id="categoryBoxWrapper" class="relatedCategories" data-testid="related-categories"><a href="/category/amateur/" class="categoryBox tm_categoryBox">Amateur</a></div>"##,
+        );
+        let pruned = slice_youporn_list(&html);
+        assert!(!pruned.contains("head_bloat"));
+        assert!(!pruned.contains("lesbian stepmom"));
         assert!(!pruned.contains("TrafficJunky Footer Ad"));
 
-        let res =
-            parse_youporn_search(with_chrome.as_bytes(), url).expect("YouPorn search should pass");
-        assert_eq!(res.data.len(), 1);
-        assert_eq!(res.data[0].id, "205140451");
-        assert_eq!(
-            res.data[0].title.as_deref(),
-            Some("Bundet en pige og sperm i hendes mund")
-        );
-        assert_eq!(res.data[0].duration.as_deref(), Some("05:45"));
-        assert_eq!(res.data[0].views.as_deref(), Some("855K"));
+        let res = parse_youporn_list(html.as_bytes(), "u").expect("list");
+        assert_list_items(&res);
+        assert_eq!(ids(&res), vec!["189700021", "17110457"]);
 
-        let premature = format!(
-            "<article class=\"video-box pc\"><div id=\"pagination\">top</div></article>\n{YOUPORN_SEARCH_HTML}"
+        let item = &res.data[0];
+        assert_eq!(
+            item.title.as_deref(),
+            Some("Behind the Scenes! Real life making Porn! Mom Anal Training!")
         );
-        assert!(!slice_youporn_search(&premature).contains("205140451"));
-        let recovered = parse_youporn_search(premature.as_bytes(), url)
-            .expect("Adaptive fallback must recover YouPorn items after premature pagination");
-        assert_eq!(recovered.data.len(), 1);
+        assert_eq!(
+            item.image.as_deref(),
+            Some(
+                "https://fi1-ph.ypncdn.com/videos/202406/28/454465551/original/(m=eafT8f)(mh=TF51NCYCnmjr9n7L)0.jpg"
+            )
+        );
+        assert_eq!(item.duration.as_deref(), Some("35:38"));
+        assert_eq!(item.views.as_deref(), Some("385K"));
+        assert_eq!(item.rating.as_deref(), Some("82%"));
+        assert_eq!(
+            item.video.as_deref(),
+            Some("https://www.youporn.com/embed/189700021/")
+        );
+
+        let old = &res.data[1];
+        assert_eq!(
+            old.title.as_deref(),
+            Some("Short haired enby pegs husband & more (11min of 28)")
+        );
+        assert!(old.duration.is_none());
+        assert_eq!(old.views.as_deref(), Some("423K"));
+        assert_eq!(old.rating.as_deref(), Some("98%"));
+    }
+
+    #[test]
+    fn test_parse_youporn_front_page_keeps_every_video_row_once() {
+        let html = page(
+            "FREE PORN VIDEOS RECOMMENDED TO YOU",
+            YP_CARD_PORNSTAR,
+            &format!(
+                r##"<section class="js_hot_videos_row hotVideosInCountry carousel-wrapper" data-testid="video-section"><div class='js_scrollableContent list-container clearfix'>{YP_CARD_OLD}{YP_CARD_PORNSTAR}</div></section>
+<div class="title-bar"><h2 class="title-text">TOP CHANNELS</h2></div>
+<div class="full-row-thumbs mostRecent-videos tm_mostRecent_videos_section" data-testid="video-section">{YP_CARD_OLD}</div>"##
+            ),
+        );
+        let res = parse_youporn_list(html.as_bytes(), "u").expect("front");
+        assert_list_items(&res);
+        assert_eq!(ids(&res), vec!["189700021", "17110457"]);
+    }
+
+    #[test]
+    fn test_parse_youporn_uploader_and_search_grids_skip_other_sections() {
+        let after_list = format!(
+            r##"<div data-testid="related_channels_section" class="js_related_results_wrapper scrollable-carousel">
+<section class="js_related_channels carousel-wrapper" aria-label="Related Channels"><h2 class="title-text">RELATED CHANNELS</h2>{YP_CARD_ELSEWHERE}</section></div>
+<section class="js_pornstar_search_results carousel-wrapper" aria-label="Pornstar search results">{YP_CARD_ELSEWHERE}</section>
+<section class="js_related_pornstars carousel-wrapper" aria-label="Related Pornstars">{YP_CARD_ELSEWHERE}</section>
+<div class="related-searches tm_related_search_terms"><a class='button bubble-porntag' href="/search/?query=stepmom">stepmom</a></div>"##
+        );
+        let html = page(
+            "Futanari",
+            &format!("{YP_CARD_OLD}{YP_CARD_PORNSTAR}"),
+            &after_list,
+        );
+        let res = parse_youporn_list(html.as_bytes(), "u").expect("uploader");
+        assert_list_items(&res);
+        assert_eq!(ids(&res), vec!["17110457", "189700021"]);
+    }
+
+    #[test]
+    fn test_parse_youporn_list_without_cards_is_empty_not_the_footer() {
+        let html = format!(
+            r##"<!DOCTYPE html><html><body>{YP_HEADER}
+<div id="mainContent"><h1 class="name-title">Nobody</h1></div>
+<footer role="contentinfo">{YP_CARD_ELSEWHERE}</footer>
+</body></html>"##
+        );
+        assert!(
+            parse_youporn_list(html.as_bytes(), "u")
+                .expect("an empty page is ok")
+                .data
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_parse_youporn_card_without_watch_link_is_skipped() {
+        let html = page(
+            "MOST RECENT VIDEOS",
+            &format!(
+                "{}{YP_CARD_OLD}",
+                YP_CARD_PORNSTAR.replace("/watch/189700021/", "/channel/futanari/")
+            ),
+            "",
+        );
+        let res = parse_youporn_list(html.as_bytes(), "u").expect("list");
+        assert_eq!(ids(&res), vec!["17110457"]);
+    }
+
+    #[test]
+    fn test_parse_youporn_related_uses_related_grid_only() {
+        let html = get_html();
+        let res = parse_youporn_related(html.as_bytes(), "u").expect("related");
+        assert_list_items(&res);
+        assert_eq!(ids(&res), vec!["189700021", "17110457"]);
+        assert!(parse_youporn_related(b"<html><body></body></html>", "u").is_err());
+    }
+
+    const YP_CATEGORIES_HTML: &str = r##"<!DOCTYPE html><html><body>
+<header><a href="/category/transgender/" class="menu_elem_text">Transgender</a></header>
+<div class="categoriesList"><a href="/category/verifiedamateurs/" class="categoryBox tm_categoryBox"><p class="tm_category_title">Verified Amateurs</p></a></div>
+<div class="title-bar"><h2 class="title-text tm_all_categories_section">All porn categories</h2></div>
+<div id="categoryBoxWrapperAll" class="categoriesList tm_categoriesList">
+    <a href="/category/amateur/" class="categoryBox tm_categoryBox">
+        <div class="link-container">
+            <img src="" data-src="https://fi1.ypncdn.com/amateur.jpg" alt="Amateur" class="js_lazy">
+            <div class="categoryTitle">
+                <p class="tm_category_title" data-testid="related-category-name">Amateur
+                    <br>
+                    <span>
+                        1,071,757
+                        videos
+                    </span>
+                </p>
+            </div>
+        </div>
+    </a>
+    <a href="/category/arab/" class="categoryBox tm_categoryBox">
+        <div class="link-container"><img src="" data-src="https://fi1.ypncdn.com/arab.jpg" alt="Arab" class="js_lazy"><div class="categoryBG"></div></div>
+    </a>
+    <a href="/category/youngandold/" class="categoryBox tm_categoryBox"><p class="tm_category_title">Young (18+) and Old<br><span>36,726 videos</span></p></a>
+    <a href="/category/popular-with-women/" class="categoryBox tm_categoryBox"><p class="tm_category_title">Popular With Women</p></a>
+    <a href="/category/amateur/" class="categoryBox tm_categoryBox"><p class="tm_category_title">Amateur</p></a>
+    <a href="/category/" class="categoryBox tm_categoryBox"><p class="tm_category_title">Broken</p></a>
+    <a href="/category/bad..id/" class="categoryBox tm_categoryBox"><p class="tm_category_title">Bad</p></a>
+    <a href="/category/blank/" class="categoryBox tm_categoryBox"><p class="tm_category_title"> </p></a>
+</div>
+<div class="title-bar"><h2 class="title-text">Popular by Country</h2></div>
+<ul class="countries-list tm_country_list"><li><a href="/category/country-link/" class="categoryBox">Country</a></li></ul>
+<footer role="contentinfo"></footer>
+</body></html>"##;
+
+    #[test]
+    fn test_parse_youporn_categories_in_site_order() {
+        let res = parse_youporn_categories(YP_CATEGORIES_HTML.as_bytes(), "u").expect("categories");
+        let pairs: Vec<(&str, &str)> = res
+            .data
+            .iter()
+            .map(|c| (c.id.as_str(), c.name.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("amateur", "Amateur"),
+                ("arab", "Arab"),
+                ("youngandold", "Young (18+) and Old"),
+                ("popular-with-women", "Popular With Women"),
+            ]
+        );
+        assert_no_none(&serde_json::to_value(&res).unwrap());
+        assert!(parse_youporn_categories(b"<html></html>", "u").is_err());
     }
 }
