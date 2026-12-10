@@ -69,10 +69,11 @@ impl WebSite for Site {
         with_page(format!("{BASE_URL}/video?o=tr"), page)
     }
 
-    /// `search/{term}` ids are search-backed categories, `-` standing for a space.
+    /// `search/{term}` ids are search-backed categories, `_` standing for a space (terms
+    /// with a literal `_` are left out of the categories, so this is reversible).
     fn category_url(id: &str, page: u32) -> String {
         match id.strip_prefix(parse::SEARCH_CATEGORY_PREFIX) {
-            Some(term) => search_url(&term.replace('-', " "), page),
+            Some(term) => search_url(&term.replace('_', " "), page),
             None => with_page(format!("{BASE_URL}/video?c={id}"), page),
         }
     }

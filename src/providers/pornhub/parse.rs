@@ -298,44 +298,41 @@ fn extract_card(card: ElementRef<'_>) -> Option<SearchItem> {
     })
 }
 
-fn extract_cards(html: &str) -> Vec<SearchItem> {
+fn extract_cards(html: &str, keep: fn(ElementRef<'_>) -> bool) -> Vec<SearchItem> {
     let document = Html::parse_document(html);
     select_all(&document, &SEL_CARD)
+        .filter(|card| keep(*card))
         .filter_map(extract_card)
         .collect()
 }
 
-fn extract_grid_cards(html: &str) -> Vec<SearchItem> {
-    let document = Html::parse_document(html);
-    select_all(&document, &SEL_CARD)
-        .filter(|card| !in_secondary_section(*card))
-        .filter_map(extract_card)
-        .collect()
-}
-
-/// Re-reads the grid up to the footer when an end marker cut it short, keeping out the
-/// rows after it (search bottom rows, "videos in your language", sidebar subscriptions).
-fn extract_list(html_str: &str) -> Vec<SearchItem> {
-    let sliced = slice_pornhub_list(html_str);
-    let items = extract_grid_cards(sliced);
-    let to_footer = slice_list_window(html_str, PH_LIST_STARTS, PH_FOOTER);
-    if items.is_empty() && sliced.len() < to_footer.len() {
-        return extract_grid_cards(to_footer);
+/// Re-reads the `wider` window when `sliced` had no cards and `wider` holds more.
+fn extract_with_fallback<'a>(
+    sliced: &str,
+    wider: impl FnOnce() -> &'a str,
+    keep: fn(ElementRef<'_>) -> bool,
+) -> Vec<SearchItem> {
+    let items = extract_cards(sliced, keep);
+    if items.is_empty() {
+        let wider = wider();
+        if sliced.len() < wider.len() {
+            return extract_cards(wider, keep);
+        }
     }
     items
 }
 
-fn extract_with_fallback(html_str: &str, sliced: &str) -> Vec<SearchItem> {
-    let items = extract_cards(sliced);
-    if items.is_empty() && sliced.len() < html_str.len() {
-        return extract_cards(html_str);
-    }
-    items
+fn in_grid(card: ElementRef<'_>) -> bool {
+    !in_secondary_section(card)
 }
 
 pub fn parse_pornhub_list(body: &[u8], url: &str) -> Result<SearchResponse, AppError> {
     let html_str = String::from_utf8_lossy(body);
-    let data = extract_list(&html_str);
+    let data = extract_with_fallback(
+        slice_pornhub_list(&html_str),
+        || slice_list_window(&html_str, PH_LIST_STARTS, PH_FOOTER),
+        in_grid,
+    );
     Ok(SearchResponse {
         success: true,
         data,
@@ -345,7 +342,7 @@ pub fn parse_pornhub_list(body: &[u8], url: &str) -> Result<SearchResponse, AppE
 
 pub fn parse_pornhub_related(body: &[u8], url: &str) -> Result<SearchResponse, AppError> {
     let html_str = String::from_utf8_lossy(body);
-    let data = extract_with_fallback(&html_str, slice_pornhub_related(&html_str));
+    let data = extract_with_fallback(slice_pornhub_related(&html_str), || &html_str, |_| true);
     if data.is_empty() {
         return Err(AppError::Scraper("No result found".to_string()));
     }
@@ -358,7 +355,10 @@ pub fn parse_pornhub_related(body: &[u8], url: &str) -> Result<SearchResponse, A
 
 fn category_id(item: &ElementRef<'_>, href: &str) -> Option<String> {
     let id = match href.strip_prefix("/video/search?search=") {
-        Some(term) => format!("{SEARCH_CATEGORY_PREFIX}{}", term.replace('+', "-")),
+        Some(term) if !term.contains('_') => {
+            format!("{SEARCH_CATEGORY_PREFIX}{}", term.replace('+', "_"))
+        }
+        Some(_) => return None,
         None => item.value().attr("data-category")?.trim().to_string(),
     };
     is_valid_id(&id).then_some(id)
@@ -640,6 +640,9 @@ mod tests {
 <li class="catPic" data-category="3"><div class="category-wrapper"><span class="categoryTitleWrapper"><a href="/video?c=3" class=""><strong>Amateur</strong></a></span></div></li>
 <li class="catPic" data-category="17"><div class="category-wrapper"><span class="categoryTitleWrapper"><a href="/video?c=17" class=""><strong>Ebony</strong></a></span></div></li>
 <li class="catPic" data-category="921"><div class="category-wrapper"><span class="categoryTitleWrapper"><a href="/video/search?search=big+reaction" class=""><strong>Big Reaction</strong></a></span></div></li>
+<li class="catPic" data-category="931"><div class="category-wrapper"><span class="categoryTitleWrapper"><a href="/video/search?search=foo-bar" class=""><strong>Foo-Bar</strong></a></span></div></li>
+<li class="catPic" data-category="932"><div class="category-wrapper"><span class="categoryTitleWrapper"><a href="/video/search?search=foo+bar" class=""><strong>Foo Bar</strong></a></span></div></li>
+<li class="catPic" data-category="933"><div class="category-wrapper"><span class="categoryTitleWrapper"><a href="/video/search?search=foo_bar" class=""><strong>Foo_Bar</strong></a></span></div></li>
 <li class="catPic" data-category=""><div class="category-wrapper"><span class="categoryTitleWrapper"><a href="/video?c=" class=""><strong>Broken</strong></a></span></div></li>
 <li class="catPic" data-category="61"><div class="category-wrapper"><span class="categoryTitleWrapper"><a href="/video?c=61" class=""><strong> </strong></a></span></div></li>
 </ul>
@@ -915,7 +918,9 @@ mod tests {
                 ("37", "18-25"),
                 ("search/ai", "Ai"),
                 ("3", "Amateur"),
-                ("search/big-reaction", "Big Reaction"),
+                ("search/big_reaction", "Big Reaction"),
+                ("search/foo-bar", "Foo-Bar"),
+                ("search/foo_bar", "Foo Bar"),
             ]
         );
         assert!(res.data.iter().all(|c| crate::util::is_valid_id(&c.id)));
@@ -931,7 +936,9 @@ mod tests {
         let res = parse_pornhub_categories(PH_CATEGORIES_HTML.as_bytes(), "u").expect("cats");
         for (id, href) in [
             ("search/ai", "/video/search?search=ai"),
-            ("search/big-reaction", "/video/search?search=big+reaction"),
+            ("search/big_reaction", "/video/search?search=big+reaction"),
+            ("search/foo-bar", "/video/search?search=foo-bar"),
+            ("search/foo_bar", "/video/search?search=foo+bar"),
         ] {
             assert!(res.data.iter().any(|c| c.id == id), "{id}");
             assert!(PH_CATEGORIES_HTML.contains(&format!("href=\"{href}\"")));

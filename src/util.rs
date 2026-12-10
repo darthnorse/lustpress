@@ -56,14 +56,15 @@ pub fn select_all<'a>(
     sel.iter().flat_map(|s| doc.select(s))
 }
 
-/// Return the first matching child element for an optional compiled selector.
-#[inline]
+/// The trimmed, non-empty `content` attribute of the first element matching `sel`.
 pub fn meta_content(doc: &scraper::Html, sel: &Option<scraper::Selector>) -> Option<String> {
     select_first(doc, sel)
         .and_then(|el| el.value().attr("content"))
         .and_then(absent)
 }
 
+/// Return the first matching child element for an optional compiled selector.
+#[inline]
 pub fn elem_first<'a>(
     el: &scraper::ElementRef<'a>,
     sel: &Option<scraper::Selector>,

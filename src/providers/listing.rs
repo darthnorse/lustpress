@@ -81,15 +81,6 @@ pub async fn fetch_site_list<S: WebSite>(
     .await
 }
 
-pub async fn fetch_categories(
-    fetch: &FetchService,
-    url: &str,
-    parse: fn(&[u8], &str) -> Result<CategoriesResponse, AppError>,
-) -> Result<CategoriesResponse, AppError> {
-    let cache_key = format!("v2:cats:{url}");
-    fetch.fetch_parsed(&cache_key, url, |b| parse(b, url)).await
-}
-
 async fn front_handler<S: WebSite>(
     State(state): State<AppState>,
     SafeQuery(query): SafeQuery<PageQuery>,
@@ -108,11 +99,7 @@ async fn newest_handler<S: WebSite>(
     let page = parse_page(query.page.as_deref());
     let res = match S::newest(page) {
         Newest::Fetch(url) => fetch_site_list::<S>(&state.fetch, &url, page, true).await?,
-        Newest::Unavailable(source) => SearchResponse {
-            success: true,
-            data: Vec::new(),
-            source,
-        },
+        Newest::Unavailable(source) => empty_list(&source),
     };
     Ok(Json(res))
 }
@@ -132,9 +119,12 @@ async fn categories_handler<S: WebSite>(
     State(state): State<AppState>,
 ) -> Result<Json<CategoriesResponse>, AppError> {
     let url = S::categories_url();
-    Ok(Json(
-        fetch_categories(&state.fetch, &url, S::parse_categories).await?,
-    ))
+    let cache_key = format!("v2:cats:{url}");
+    let res = state
+        .fetch
+        .fetch_parsed(&cache_key, &url, |b| S::parse_categories(b, &url))
+        .await?;
+    Ok(Json(res))
 }
 
 async fn category_handler<S: WebSite>(

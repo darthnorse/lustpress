@@ -9,9 +9,9 @@ use crate::providers::listing::{
     parse_account_videos, parse_paged_list,
 };
 use crate::util::{
-    absent, capture_group, elem_first, is_valid_id, iso_date, second_to_minute, select_all,
-    select_first, slice_before_footer, slice_head_meta, slice_list_window, slice_tag_window,
-    static_regex, static_selector, text_of,
+    absent, capture_group, elem_first, is_valid_id, iso_date, meta_content, second_to_minute,
+    select_all, select_first, slice_before_footer, slice_head_meta, slice_list_window,
+    slice_tag_window, static_regex, static_selector, text_of,
 };
 use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
@@ -173,9 +173,7 @@ fn extract_xvideos_get(
     meta_doc: &Html,
     tabs_doc: &Html,
 ) -> Option<VideoResponse> {
-    let link = select_first(head_doc, &SEL_OG_URL)
-        .and_then(|el| el.value().attr("content"))
-        .and_then(absent)?;
+    let link = meta_content(head_doc, &SEL_OG_URL)?;
 
     let mut parts = link.split('/');
     let id = match (parts.nth(3), parts.next()) {
@@ -183,16 +181,11 @@ fn extract_xvideos_get(
         _ => return None,
     };
 
-    let title = select_first(head_doc, &SEL_OG_TITLE)
-        .and_then(|el| el.value().attr("content"))
-        .and_then(absent)?;
+    let title = meta_content(head_doc, &SEL_OG_TITLE)?;
 
-    let image = select_first(head_doc, &SEL_OG_IMAGE)
-        .and_then(|el| el.value().attr("content"))
-        .and_then(absent);
+    let image = meta_content(head_doc, &SEL_OG_IMAGE);
 
-    let duration = select_first(head_doc, &SEL_OG_DURATION)
-        .and_then(|el| el.value().attr("content"))
+    let duration = meta_content(head_doc, &SEL_OG_DURATION)
         .and_then(|v| v.parse::<u64>().ok())
         .map(second_to_minute);
 

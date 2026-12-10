@@ -7,8 +7,7 @@ use crate::providers::listing::{is_valid_path_id, parse_html_categories};
 use crate::util::{
     absent, elem_all, elem_first, find_earliest_tag_marker, find_first_prioritized_tag_marker,
     is_valid_id, long_date, meta_content, second_to_minute, select_all, select_first,
-    slice_before_footer, slice_head_meta, slice_list_window, slice_tag_window, static_selector,
-    text_of,
+    slice_before_footer, slice_head_meta, slice_tag_window, static_selector, text_of,
 };
 use scraper::{ElementRef, Html, Selector};
 use std::collections::HashSet;
@@ -59,8 +58,18 @@ static SEL_CATEGORY_IMG: LazyLock<Option<Selector>> = LazyLock::new(|| static_se
 
 const YP_LIST_STARTS: &[&str] = &["<article class=\"video-box"];
 
+const YP_PAGINATION: &str = "id=\"pagination\"";
+
+/// Carousels after the grid that carry video cards of their own.
+const YP_SECONDARY_SECTIONS: &[&str] = &[
+    "js_related_results_wrapper",
+    "js_related_channels",
+    "js_pornstar_search_results",
+    "js_related_pornstars",
+];
+
 const YP_LIST_ENDS: &[&str] = &[
-    "id=\"pagination\"",
+    YP_PAGINATION,
     "data-testid=\"related_channels_section\"",
     "class=\"js_related_channels",
     "class=\"js_pornstar_search_results",
@@ -107,21 +116,51 @@ fn slice_youporn_get_details(html: &str) -> Option<&str> {
     )
 }
 
+/// Where the listing parse starts and where its first video card is. When a carousel with
+/// cards of its own opens before the first card, the parse starts at that carousel so its
+/// cards can be told apart by ancestry.
+fn listing_start(scope: &str) -> Option<(usize, usize)> {
+    let card = find_first_prioritized_tag_marker(scope, 0, YP_LIST_STARTS)?;
+    let from =
+        find_earliest_tag_marker(scope.get(..card)?, 0, YP_SECONDARY_SECTIONS).unwrap_or(card);
+    Some((from, card))
+}
+
 /// Slices a listing page from its first video card to the pagination, leaving out the
 /// related channel, pornstar, category and search rows, comments and the footer.
 pub(crate) fn slice_youporn_list(html: &str) -> &str {
-    slice_list_window(slice_before_footer(html), YP_LIST_STARTS, YP_LIST_ENDS)
+    let scope = slice_before_footer(html);
+    let Some((from, card)) = listing_start(scope) else {
+        return scope;
+    };
+    let end = find_earliest_tag_marker(scope, card, YP_LIST_ENDS).unwrap_or(scope.len());
+    scope.get(from..end).unwrap_or(scope)
 }
 
-/// The listing window when an end marker sits inside the first card (a placeholder card
-/// carrying its own pagination): the end is searched again after that card closes.
+/// The listing window when the pagination marker sits inside the first card (a placeholder
+/// card carrying its own pagination): the end is searched again after that card closes.
+/// Any other end marker stays a hard boundary.
 fn slice_youporn_list_past_first_card(html: &str) -> Option<&str> {
+    const CARD_END: &str = "</article>";
     let scope = slice_before_footer(html);
-    let start = find_first_prioritized_tag_marker(scope, 0, YP_LIST_STARTS)?;
-    let early_end = find_earliest_tag_marker(scope, start, YP_LIST_ENDS)?;
-    let resume = early_end + scope.get(early_end..)?.find("</article>")? + "</article>".len();
-    let end = find_earliest_tag_marker(scope, resume, YP_LIST_ENDS).unwrap_or(scope.len());
-    scope.get(start..end)
+    let (from, card) = listing_start(scope)?;
+    let first_card_end = card + scope.get(card..)?.find(CARD_END)? + CARD_END.len();
+    let early_end = find_earliest_tag_marker(scope, card, YP_LIST_ENDS)?;
+    if early_end >= first_card_end
+        || find_earliest_tag_marker(scope, card, &[YP_PAGINATION]) != Some(early_end)
+    {
+        return None;
+    }
+    let end = find_earliest_tag_marker(scope, first_card_end, YP_LIST_ENDS).unwrap_or(scope.len());
+    scope.get(from..end)
+}
+
+fn in_secondary_section(card: ElementRef<'_>) -> bool {
+    card.ancestors().filter_map(ElementRef::wrap).any(|el| {
+        el.value()
+            .classes()
+            .any(|c| YP_SECONDARY_SECTIONS.contains(&c))
+    })
 }
 
 fn site_path(href: &str) -> &str {
@@ -296,6 +335,7 @@ fn extract_cards(html: &str) -> Vec<SearchItem> {
     let document = Html::parse_document(html);
     let mut seen = HashSet::new();
     select_all(&document, &SEL_CARD)
+        .filter(|card| !in_secondary_section(*card))
         .filter_map(extract_card)
         .filter(|item| seen.insert(item.id.clone()))
         .collect()
@@ -862,6 +902,24 @@ RELATED_CARDS
         assert!(!slice_youporn_list(&html).contains("189700021"));
         let res = parse_youporn_list(html.as_bytes(), "u").expect("list");
         assert_eq!(ids(&res), vec!["189700021", "17110457"]);
+    }
+
+    #[test]
+    fn test_parse_youporn_empty_grid_ignores_the_related_carousel() {
+        let related = format!(
+            r##"<div data-testid="related_channels_section" class="js_related_results_wrapper scrollable-carousel">
+<section class="js_related_channels carousel-wrapper">{YP_CARD_ELSEWHERE}</section></div>"##
+        );
+        for grid in ["", r#"<article class="video-box pc"></article>"#] {
+            let html = page("Nobody", grid, &related);
+            assert!(
+                parse_youporn_list(html.as_bytes(), "u")
+                    .expect("empty grid")
+                    .data
+                    .is_empty(),
+                "{grid}"
+            );
+        }
     }
 
     #[test]
