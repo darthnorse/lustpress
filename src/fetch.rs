@@ -21,8 +21,8 @@ pub(crate) fn is_transient(err: &reqwest::Error) -> bool {
 }
 
 /// Runs an idempotent upstream attempt, repeating it once on a transient error. Each client call
-/// is bounded by the client's own timeout; a proxy that failed the first attempt is in cooldown
-/// for the second, so the retry goes direct.
+/// is bounded by the client's own timeout. A proxy whose send failed is in cooldown, so that
+/// retry goes direct; after a body error on a healthy proxy the retry uses the proxy again.
 async fn retry_once_on_transient<T, F, Fut>(attempt: F) -> Result<T, reqwest::Error>
 where
     F: Fn() -> Fut,

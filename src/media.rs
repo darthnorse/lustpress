@@ -85,7 +85,8 @@ pub fn remote_hls(body: &[u8]) -> Vec<String> {
 
 /// Fetches and parses a video page, then appends the HLS playlists its remote media
 /// endpoint returns. The page alone only holds a short-lived endpoint URL, so the
-/// resolved response is what gets cached.
+/// resolved response is what gets cached; one whose endpoint fetch failed is returned
+/// uncached, so the next request can still find the stream.
 pub async fn fetch_get_with_remote_hls(
     fetch: &FetchService,
     cache_key: &str,
@@ -98,12 +99,16 @@ pub async fn fetch_get_with_remote_hls(
     }
     let body = fetch.fetch_raw_uncached(url).await?;
     let mut res = parse(&body)?;
-    if let Some(endpoint) = remote_hls_endpoint(&body, origin)
-        && let Ok(media) = fetch.fetch_raw_uncached(&endpoint).await
-    {
-        res.assets.extend(remote_hls(&media));
+    let mut cacheable = true;
+    if let Some(endpoint) = remote_hls_endpoint(&body, origin) {
+        match fetch.fetch_raw_uncached(&endpoint).await {
+            Ok(media) => res.assets.extend(remote_hls(&media)),
+            Err(_) => cacheable = false,
+        }
     }
-    fetch.store(cache_key, &res).await;
+    if cacheable {
+        fetch.store(cache_key, &res).await;
+    }
     Ok(res)
 }
 
@@ -157,5 +162,77 @@ mod tests {
         assert!(page_hls(b"<html>no player</html>").is_empty());
         assert!(page_hls(br#""mediaDefinitions":[{"format":"hls","#).is_empty());
         assert!(remote_hls(b"not json").is_empty());
+    }
+
+    fn stub_get(_: &[u8]) -> Result<VideoResponse, AppError> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "success": true,
+            "data": {"title": "t", "id": "1", "models": [], "tags": []},
+            "source": "test",
+            "assets": [],
+        }))
+        .unwrap())
+    }
+
+    #[tokio::test]
+    async fn get_with_failed_remote_fetch_is_not_cached() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let remote_up = Arc::new(AtomicBool::new(false));
+        let remote_up_bg = Arc::clone(&remote_up);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0_u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let body = if request.starts_with("GET /media/hls") {
+                    if !remote_up_bg.load(Ordering::Relaxed) {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        continue;
+                    }
+                    REMOTE_ANSWER
+                } else {
+                    REDTUBE_PAGE
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(body.as_bytes()).await;
+            }
+        });
+
+        let cache = crate::cache::CacheService::new(64 * 1024, 1, None, false).unwrap();
+        let fetch = FetchService::new(
+            reqwest::Client::builder().build().unwrap(),
+            None,
+            cache,
+            "test-ua".to_string(),
+        );
+        let origin = format!("http://{addr}");
+        let url = format!("{origin}/123");
+        let key = "v2:video:test";
+
+        let first = fetch_get_with_remote_hls(&fetch, key, &url, &origin, stub_get)
+            .await
+            .unwrap();
+        assert!(first.assets.is_empty());
+        assert!(fetch.cached::<VideoResponse>(key).await.is_none());
+
+        remote_up.store(true, Ordering::Relaxed);
+        let second = fetch_get_with_remote_hls(&fetch, key, &url, &origin, stub_get)
+            .await
+            .unwrap();
+        assert_eq!(second.assets.len(), 2);
+        let cached = fetch.cached::<VideoResponse>(key).await.unwrap();
+        assert_eq!(cached.assets, second.assets);
     }
 }
