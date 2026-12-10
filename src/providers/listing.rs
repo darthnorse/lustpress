@@ -1,4 +1,5 @@
 use axum::http::StatusCode;
+use chrono::{Datelike, NaiveDate};
 use serde::Deserialize;
 
 use crate::error::AppError;
@@ -21,6 +22,22 @@ pub fn parse_page(raw: Option<&str>) -> u32 {
     raw.and_then(|p| p.trim().parse::<u32>().ok())
         .filter(|&p| p > 0)
         .unwrap_or(1)
+}
+
+pub fn paged(first: String, page: u32) -> String {
+    if page <= 1 {
+        first
+    } else {
+        format!("{first}/{}", page - 1)
+    }
+}
+
+pub fn previous_month(today: NaiveDate) -> String {
+    if today.month() == 1 {
+        format!("{}-12", today.year() - 1)
+    } else {
+        format!("{}-{:02}", today.year(), today.month() - 1)
+    }
 }
 
 pub fn finish_list(
@@ -135,6 +152,19 @@ mod tests {
             finish_list(2, true, Err(upstream(502)), "s"),
             Err(AppError::Upstream { .. })
         ));
+    }
+
+    #[test]
+    fn paged_adds_a_zero_based_page_after_the_first() {
+        assert_eq!(paged("https://x/best".to_string(), 1), "https://x/best");
+        assert_eq!(paged("https://x/best".to_string(), 3), "https://x/best/2");
+    }
+
+    #[test]
+    fn top_month_is_the_previous_month() {
+        let date = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert_eq!(previous_month(date(2026, 12, 10)), "2026-11");
+        assert_eq!(previous_month(date(2027, 1, 1)), "2026-12");
     }
 
     #[test]

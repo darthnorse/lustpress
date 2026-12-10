@@ -5,9 +5,9 @@ use crate::model::{
     VideoResponse,
 };
 use crate::util::{
-    absent, capture_group, elem_first, second_to_minute, select_all, select_first,
-    slice_before_footer, slice_head_meta, slice_list_window, slice_tag_window, static_regex,
-    static_selector,
+    absent, capture_group, decode_entities, elem_first, iso_date, second_to_minute, select_all,
+    select_first, slice_before_footer, slice_head_meta, slice_list_window, slice_tag_window,
+    static_regex, static_selector,
 };
 use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
@@ -162,25 +162,6 @@ pub(crate) fn slice_xvideos_search(html: &str) -> &str {
 
 fn text_of(el: ElementRef<'_>) -> Option<String> {
     absent(&el.text().collect::<String>())
-}
-
-fn decode_entities(raw: &str) -> String {
-    Html::parse_fragment(raw).root_element().text().collect()
-}
-
-fn iso_date(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    match trimmed.get(..10) {
-        Some(date)
-            if date.bytes().enumerate().all(|(i, b)| match i {
-                4 | 7 => b == b'-',
-                _ => b.is_ascii_digit(),
-            }) =>
-        {
-            date
-        }
-        _ => trimmed,
-    }
 }
 
 fn model_name(link: ElementRef<'_>) -> Option<String> {

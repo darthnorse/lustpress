@@ -2,11 +2,13 @@ pub mod parse;
 
 use crate::error::{AppError, SafeQuery};
 use crate::model::{CategoriesResponse, SearchResponse, VideoResponse};
-use crate::providers::listing::{IdPageQuery, PageQuery, fetch_list, is_valid_path_id, parse_page};
+use crate::providers::listing::{
+    IdPageQuery, PageQuery, fetch_list, is_valid_path_id, paged, parse_page, previous_month,
+};
 use crate::state::AppState;
 use crate::util::{encode_query, is_valid_id};
 use axum::{Json, Router, extract::State, routing::get};
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::Utc;
 use serde::Deserialize;
 
 pub(super) const BASE_URL: &str = "https://www.xvideos.com";
@@ -29,14 +31,6 @@ pub fn build_xvideos_url(id: &str) -> String {
         format!("{BASE_URL}/{clean}")
     } else {
         format!("{BASE_URL}/video{clean}")
-    }
-}
-
-fn paged(first: String, page: u32) -> String {
-    if page <= 1 {
-        first
-    } else {
-        format!("{first}/{}", page - 1)
     }
 }
 
@@ -66,14 +60,6 @@ fn search_url(key: &str, page: u32) -> String {
         format!("{BASE_URL}/?k={encoded_key}")
     } else {
         format!("{BASE_URL}/?k={encoded_key}&p={}", page - 1)
-    }
-}
-
-fn previous_month(today: NaiveDate) -> String {
-    if today.month() == 1 {
-        format!("{}-12", today.year() - 1)
-    } else {
-        format!("{}-{:02}", today.year(), today.month() - 1)
     }
 }
 
@@ -305,13 +291,6 @@ mod tests {
         );
         assert_eq!(search_url("a b", 1), "https://www.xvideos.com/?k=a+b");
         assert_eq!(search_url("a b", 2), "https://www.xvideos.com/?k=a+b&p=1");
-    }
-
-    #[test]
-    fn top_month_is_the_previous_month() {
-        let date = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-        assert_eq!(previous_month(date(2026, 12, 10)), "2026-11");
-        assert_eq!(previous_month(date(2027, 1, 1)), "2026-12");
     }
 
     #[test]

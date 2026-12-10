@@ -215,6 +215,28 @@ pub(crate) fn slice_before_footer(html: &str) -> &str {
     html.get(..end_pos).unwrap_or(html)
 }
 
+pub(crate) fn decode_entities(raw: &str) -> String {
+    scraper::Html::parse_fragment(raw)
+        .root_element()
+        .text()
+        .collect()
+}
+
+pub(crate) fn iso_date(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    match trimmed.get(..10) {
+        Some(date)
+            if date.bytes().enumerate().all(|(i, b)| match i {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            }) =>
+        {
+            date
+        }
+        _ => trimmed,
+    }
+}
+
 /// Validates that an ID query is safe against URL query injection / path traversal (PRD J6)
 pub fn is_valid_id(id: &str) -> bool {
     let clean = id.trim();
