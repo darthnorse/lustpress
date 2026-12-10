@@ -201,13 +201,14 @@ fn extract_xnxx_get(html_str: &str, head_doc: &Html, details_doc: &Html) -> Vide
             title,
             id,
             image: Some(image),
-            duration,
-            views,
+            duration: Some(duration),
+            views: Some(views),
             rating: Some(rating),
-            uploaded: publish,
+            uploaded: Some(publish),
             upvoted: Some(upvote),
             downvoted: Some(downvote),
             channel: None,
+            uploader: None,
             models,
             tags,
         },
@@ -458,9 +459,12 @@ mod tests {
         let res = parse_xnxx_get(XNXX_GET_HTML.as_bytes()).expect("XNXX get parse should succeed");
         assert_eq!(res.data.id, "video-1crugx78/chainsaw_man_hentai");
         assert_eq!(res.data.title, "Chainsaw man hentai");
-        assert_eq!(res.data.duration, "2min, 50sec");
+        assert_eq!(res.data.duration.as_deref(), Some("2min, 50sec"));
         assert_eq!(res.data.rating.as_deref(), Some("94%"));
-        assert_eq!(res.data.uploaded, "2024-08-02T22:47:31+00:00");
+        assert_eq!(
+            res.data.uploaded.as_deref(),
+            Some("2024-08-02T22:47:31+00:00")
+        );
         assert_eq!(res.data.upvoted.as_deref(), Some("744"));
         assert_eq!(res.data.downvoted.as_deref(), Some("45"));
         assert_eq!(res.data.tags, vec!["sex", "hentai"]);

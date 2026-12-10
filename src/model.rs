@@ -50,17 +50,46 @@ pub struct VideoDetails {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
-    pub duration: String,
-    pub views: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub views: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rating: Option<String>,
-    pub uploaded: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploaded: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub upvoted: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub downvoted: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploader: Option<Uploader>,
     pub models: Vec<String>,
     pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, SimpleObject)]
+#[graphql(name = "Uploader")]
+pub struct Uploader {
+    pub name: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, SimpleObject)]
+#[graphql(name = "Category")]
+pub struct Category {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, SimpleObject)]
+#[graphql(name = "CategoriesResult")]
+pub struct CategoriesResponse {
+    pub success: bool,
+    pub data: Vec<Category>,
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, SimpleObject)]

@@ -239,9 +239,25 @@ pub fn is_valid_id(id: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '/' || c == '.')
 }
 
+pub fn absent(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    match trimmed {
+        "" | "None" | "N/A" => None,
+        _ => Some(trimmed.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_absent() {
+        assert_eq!(absent(" None "), None);
+        assert_eq!(absent(""), None);
+        assert_eq!(absent("N/A"), None);
+        assert_eq!(absent("12%"), Some("12%".to_string()));
+    }
 
     #[test]
     fn test_is_valid_id() {

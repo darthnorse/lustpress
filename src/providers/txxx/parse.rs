@@ -186,13 +186,14 @@ pub fn parse_txxx_get(bytes: &[u8]) -> Result<VideoResponse, AppError> {
             title: video.title.unwrap_or_else(|| "None".to_string()),
             id: video_id_str.clone(),
             image: Some(image),
-            duration: video.duration.unwrap_or_else(|| "None".to_string()),
-            views,
+            duration: Some(video.duration.unwrap_or_else(|| "None".to_string())),
+            views: Some(views),
             rating: Some(rating),
-            uploaded: video.post_date.unwrap_or_else(|| "None".to_string()),
+            uploaded: Some(video.post_date.unwrap_or_else(|| "None".to_string())),
             upvoted: Some(upvoted),
             downvoted: Some(downvoted),
             channel: video.channel.and_then(|c| c.title),
+            uploader: None,
             models,
             tags: all_tags,
         },
@@ -510,8 +511,8 @@ mod tests {
         let res = parse_txxx_get(TXXX_GET_JSON.as_bytes()).expect("TXXX get should pass");
         assert_eq!(res.data.id, "5309183");
         assert_eq!(res.data.title, "Femboy");
-        assert_eq!(res.data.duration, "9:35");
-        assert_eq!(res.data.views, "7449");
+        assert_eq!(res.data.duration.as_deref(), Some("9:35"));
+        assert_eq!(res.data.views.as_deref(), Some("7449"));
         assert_eq!(res.data.channel.as_deref(), Some("FULL VIDEO"));
         assert_eq!(res.data.tags, vec!["Doggystyle"]);
         assert_eq!(res.source, "https://txxx.com/videos/5309183/femboy2/");

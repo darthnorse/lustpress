@@ -160,13 +160,14 @@ fn extract_youporn_get(head_doc: &Html, details_doc: &Html) -> VideoResponse {
             title,
             id,
             image: Some(image.clone()),
-            duration,
-            views,
+            duration: Some(duration),
+            views: Some(views),
             rating: Some(rating),
-            uploaded: publish,
+            uploaded: Some(publish),
             upvoted: Some("None".to_string()),
             downvoted: Some("None".to_string()),
             channel: None,
+            uploader: None,
             models,
             tags,
         },
@@ -356,10 +357,10 @@ mod tests {
             res.data.title,
             "\"Fuck me Hard while your Wife is away!\" - Busty Blonde neighbor girl is slutty as hell (Polly Yangs)"
         );
-        assert_eq!(res.data.duration, "34min, 34sec");
-        assert_eq!(res.data.views, "2.6M");
+        assert_eq!(res.data.duration.as_deref(), Some("34min, 34sec"));
+        assert_eq!(res.data.views.as_deref(), Some("2.6M"));
         assert_eq!(res.data.rating.as_deref(), Some("86%"));
-        assert_eq!(res.data.uploaded, "December 9, 2024");
+        assert_eq!(res.data.uploaded.as_deref(), Some("December 9, 2024"));
         assert_eq!(res.data.models, vec!["Polly Yangs"]);
         assert_eq!(res.data.tags, vec!["Big Tits", "cum in mouth"]);
 

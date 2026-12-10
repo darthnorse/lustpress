@@ -214,13 +214,14 @@ fn extract_xhamster_get(
             title,
             id,
             image: Some(image.clone()),
-            duration,
-            views,
+            duration: Some(duration),
+            views: Some(views),
             rating: Some(rating),
-            uploaded: publish,
+            uploaded: Some(publish),
             upvoted: Some(upvote),
             downvoted: Some(downvote),
             channel: None,
+            uploader: None,
             models,
             tags,
         },
@@ -394,9 +395,9 @@ mod tests {
             parse_xhamster_get(XHAMSTER_GET_HTML.as_bytes()).expect("xHamster get should pass");
         assert_eq!(res.data.id, "spx-x-family-animation-xhonCAu");
         assert_eq!(res.data.title, "SPX X FAMILY Animation");
-        assert_eq!(res.data.duration, "73");
-        assert_eq!(res.data.views, "1868129");
-        assert_eq!(res.data.uploaded, "2024-03-15 10:00:00");
+        assert_eq!(res.data.duration.as_deref(), Some("73"));
+        assert_eq!(res.data.views.as_deref(), Some("1868129"));
+        assert_eq!(res.data.uploaded.as_deref(), Some("2024-03-15 10:00:00"));
         assert_eq!(res.data.rating.as_deref(), Some("98"));
         assert_eq!(res.data.upvoted.as_deref(), Some("3853"));
         assert_eq!(res.data.downvoted.as_deref(), Some("67"));

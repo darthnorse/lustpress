@@ -163,13 +163,14 @@ fn extract_redtube_get(head_doc: &Html, details_doc: &Html) -> VideoResponse {
             title,
             id,
             image: Some(image.clone()),
-            duration,
-            views,
+            duration: Some(duration),
+            views: Some(views),
             rating: Some(rating.clone()),
-            uploaded: publish,
+            uploaded: Some(publish),
             upvoted: Some(rating),
             downvoted: None,
             channel: None,
+            uploader: None,
             models,
             tags,
         },
@@ -366,10 +367,10 @@ mod tests {
             res.data.title,
             "SPYxFamily Fucked Yor Forger with a big cock. Cosplay"
         );
-        assert_eq!(res.data.duration, "5min, 18sec");
-        assert_eq!(res.data.views, "2.1M Views");
+        assert_eq!(res.data.duration.as_deref(), Some("5min, 18sec"));
+        assert_eq!(res.data.views.as_deref(), Some("2.1M Views"));
         assert_eq!(res.data.rating.as_deref(), Some("87%"));
-        assert_eq!(res.data.uploaded, "November 11, 2022");
+        assert_eq!(res.data.uploaded.as_deref(), Some("November 11, 2022"));
         assert_eq!(res.data.tags, vec!["Blowjob", "Fetish"]);
         assert_eq!(res.data.models, vec!["Yor Forger Cosplay"]);
     }

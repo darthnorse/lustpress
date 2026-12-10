@@ -197,13 +197,14 @@ fn extract_pornhub_get(head_doc: &Html, details_doc: &Html) -> VideoResponse {
             title,
             id,
             image: Some(image.clone()),
-            duration,
-            views,
+            duration: Some(duration),
+            views: Some(views),
             rating: Some(rating),
-            uploaded: video_info,
+            uploaded: Some(video_info),
             upvoted: Some(upvote),
             downvoted: Some(downvote),
             channel: None,
+            uploader: None,
             models,
             tags,
         },
@@ -441,10 +442,10 @@ mod tests {
             res.data.title,
             "Makima Gives Denji a \"reward\"! (Chainsaw Man)"
         );
-        assert_eq!(res.data.duration, "3min, 32sec");
-        assert_eq!(res.data.views, "21.5M");
+        assert_eq!(res.data.duration.as_deref(), Some("3min, 32sec"));
+        assert_eq!(res.data.views.as_deref(), Some("21.5M"));
         assert_eq!(res.data.rating.as_deref(), Some("None"));
-        assert_eq!(res.data.uploaded, "3 years ago");
+        assert_eq!(res.data.uploaded.as_deref(), Some("3 years ago"));
         assert_eq!(res.data.upvoted.as_deref(), Some("68909"));
         assert_eq!(res.data.downvoted.as_deref(), Some("None"));
         assert!(res.data.tags.contains(&"makima".to_string()));

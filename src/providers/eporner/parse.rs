@@ -123,13 +123,14 @@ pub fn parse_eporner_get(body: &[u8], _url: &str) -> Result<VideoResponse, AppEr
             title,
             id: full_id,
             image,
-            duration,
-            views,
+            duration: Some(duration),
+            views: Some(views),
             rating,
-            uploaded,
+            uploaded: Some(uploaded),
             upvoted: Some("0".to_string()),
             downvoted: Some("0".to_string()),
             channel: None,
+            uploader: None,
             models: Vec::new(),
             tags,
         },
@@ -247,8 +248,8 @@ mod tests {
         .unwrap();
         assert_eq!(res.data.id, "video-QA9SDiaykxh");
         assert_eq!(res.data.title, "Makima's Sweet Blowjob And Her Tasty Cum");
-        assert_eq!(res.data.views, "1991");
-        assert_eq!(res.data.duration, "17min, 6sec");
+        assert_eq!(res.data.views.as_deref(), Some("1991"));
+        assert_eq!(res.data.duration.as_deref(), Some("17min, 6sec"));
         assert_eq!(res.data.rating.as_deref(), Some("94.40"));
         assert_eq!(res.data.upvoted.as_deref(), Some("0"));
         assert_eq!(res.data.downvoted.as_deref(), Some("0"));

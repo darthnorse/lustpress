@@ -229,13 +229,14 @@ fn extract_xvideos_get(
             title,
             id,
             image: Some(image),
-            duration,
-            views,
+            duration: Some(duration),
+            views: Some(views),
             rating: Some(rating),
-            uploaded: publish,
+            uploaded: Some(publish),
             upvoted: Some(upvote),
             downvoted: Some(downvote),
             channel: None,
+            uploader: None,
             models,
             tags,
         },
@@ -501,8 +502,8 @@ mod tests {
             res.data.id,
             "video.olpkhivb703/chizuru_mizuhara_ntr_cheating_sex_anime_hentai_animation"
         );
-        assert_eq!(res.data.duration, "3min, 12sec");
-        assert_eq!(res.data.views, "674,201");
+        assert_eq!(res.data.duration.as_deref(), Some("3min, 12sec"));
+        assert_eq!(res.data.views.as_deref(), Some("674,201"));
         assert_eq!(res.data.upvoted.as_deref(), Some("959"));
         assert_eq!(res.data.downvoted.as_deref(), Some("212"));
         assert_eq!(res.data.tags, vec!["hentai", "anime"]);
