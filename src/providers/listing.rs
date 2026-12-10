@@ -47,9 +47,9 @@ pub fn is_valid_path_id(id: &str, kinds: &[&str]) -> bool {
     if !is_valid_id(id) || id.starts_with('/') {
         return false;
     }
-    id.split('/')
-        .next()
-        .is_some_and(|kind| kinds.contains(&kind))
+    let mut segments = id.split('/');
+    segments.next().is_some_and(|kind| kinds.contains(&kind))
+        && segments.next().is_some_and(|slug| !slug.is_empty())
 }
 
 #[cfg(test)]
@@ -129,6 +129,8 @@ mod tests {
         assert!(!is_valid_path_id("pornstar/x", &kinds));
         assert!(!is_valid_path_id("model/../x", &kinds));
         assert!(!is_valid_path_id("model/x?y=1", &kinds));
+        assert!(!is_valid_path_id("model", &kinds));
+        assert!(!is_valid_path_id("model/", &kinds));
     }
 
     #[test]
