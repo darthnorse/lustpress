@@ -4,10 +4,11 @@ use crate::model::{
     CategoriesResponse, Category, SearchItem, SearchResponse, StringOrNum, Uploader, VideoDetails,
     VideoResponse,
 };
+use crate::providers::listing::{canonical_video_id, is_alnum_token};
 use crate::util::{
     absent, capture_group, decode_entities, elem_first, iso_date, second_to_minute, select_all,
     select_first, slice_before_footer, slice_head_meta, slice_list_window, slice_tag_window,
-    static_regex, static_selector,
+    static_regex, static_selector, text_of,
 };
 use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
@@ -160,8 +161,12 @@ pub(crate) fn slice_xvideos_search(html: &str) -> &str {
     )
 }
 
-fn text_of(el: ElementRef<'_>) -> Option<String> {
-    absent(&el.text().collect::<String>())
+pub fn video_id(href: &str) -> Option<String> {
+    canonical_video_id(href, |head| {
+        head.strip_prefix("video.")
+            .or_else(|| head.strip_prefix("video"))
+            .is_some_and(is_alnum_token)
+    })
 }
 
 fn model_name(link: ElementRef<'_>) -> Option<String> {
@@ -199,7 +204,7 @@ fn extract_xvideos_get(
 
     let mut parts = link.split('/');
     let id = match (parts.nth(3), parts.next()) {
-        (Some(p3), Some(p4)) if !p3.is_empty() && !p4.is_empty() => format!("{p3}/{p4}"),
+        (Some(p3), Some(p4)) => video_id(&format!("{p3}/{p4}"))?,
         _ => return None,
     };
 
@@ -330,9 +335,9 @@ struct Card<'a> {
 }
 
 impl Card<'_> {
-    fn into_item(self) -> SearchItem {
-        let id = self.href.trim_start_matches('/').to_string();
-        SearchItem {
+    fn into_item(self) -> Option<SearchItem> {
+        let id = video_id(self.href)?;
+        Some(SearchItem {
             link: build_xvideos_url(&id),
             id,
             title: self.title,
@@ -342,7 +347,7 @@ impl Card<'_> {
             views: self.views,
             uploader: None,
             video: self.embed_id.map(|e| format!("{BASE_URL}/embedframe/{e}")),
-        }
+        })
     }
 }
 
@@ -380,7 +385,7 @@ fn extract_xvideos_search_items(document: &Html) -> Vec<SearchItem> {
 
         let (title, duration) = titles_durations.get(i).cloned().unwrap_or_default();
 
-        items.push(
+        items.extend(
             Card {
                 href,
                 embed_id: elem_first(&el, &SEL_SEARCH_IMG)
@@ -400,7 +405,7 @@ fn extract_xvideos_search_items(document: &Html) -> Vec<SearchItem> {
         else {
             continue;
         };
-        items.push(
+        items.extend(
             Card {
                 href,
                 embed_id: el
@@ -493,7 +498,7 @@ pub fn parse_xvideos_uploader(body: &[u8], url: &str) -> Result<SearchResponse, 
                 return None;
             }
             let slug = video.u.rsplit('/').next().filter(|s| !s.is_empty())?;
-            let id = format!("video.{}/{slug}", video.eid);
+            let id = video_id(&format!("video.{}/{slug}", video.eid))?;
             let title = absent(&decode_entities(&video.tf)).or_else(|| absent(&video.t));
             Some(SearchItem {
                 link: build_xvideos_url(&id),
@@ -531,12 +536,12 @@ pub fn parse_xvideos_related(body: &[u8], url: &str) -> Result<SearchResponse, A
 
     let items: Vec<SearchItem> = raw_list
         .into_iter()
-        .map(|rel| {
-            let trimmed_id = rel.u.trim_matches('/').to_string();
+        .filter_map(|rel| {
+            let id = video_id(&rel.u)?;
 
-            SearchItem {
-                link: build_xvideos_url(&trimmed_id),
-                id: trimmed_id,
+            Some(SearchItem {
+                link: build_xvideos_url(&id),
+                id,
                 title: absent(&rel.t),
                 image: absent(&rel.i),
                 duration: absent(&rel.d),
@@ -544,7 +549,7 @@ pub fn parse_xvideos_related(body: &[u8], url: &str) -> Result<SearchResponse, A
                 views: absent(&rel.n),
                 uploader: None,
                 video: rel.id.map(|id| format!("{BASE_URL}/embedframe/{id}")),
-            }
+            })
         })
         .collect();
 
@@ -558,6 +563,7 @@ pub fn parse_xvideos_related(body: &[u8], url: &str) -> Result<SearchResponse, A
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::test_support::assert_no_none;
 
     #[test]
     fn test_xvideos_static_patterns_compile() {
@@ -592,15 +598,6 @@ mod tests {
         assert!(SEL_CARD_V4_VIEWS.is_some());
         assert!(SEL_CATEGORY_LINK.is_some());
         assert!(RE_CURRENT_PAGE.is_some());
-    }
-
-    fn assert_no_none(value: &serde_json::Value) {
-        match value {
-            serde_json::Value::String(s) => assert!(s != "None" && !s.is_empty(), "{value}"),
-            serde_json::Value::Array(items) => items.iter().for_each(assert_no_none),
-            serde_json::Value::Object(map) => map.values().for_each(assert_no_none),
-            _ => {}
-        }
     }
 
     fn assert_list_items(res: &SearchResponse) {
@@ -657,10 +654,7 @@ data-videoid="92727247" id="pic_92727247"
             .expect("front");
         assert_list_items(&res);
         assert_eq!(res.data.len(), 1, "THUMBNUM cards are skipped");
-        assert_eq!(
-            res.data[0].id,
-            "video.olpemcf136e/60479290/0/a_taste_for_older_men"
-        );
+        assert_eq!(res.data[0].id, "video.olpemcf136e/a_taste_for_older_men");
         assert_eq!(
             res.data[0].title.as_deref(),
             Some("A Taste for Older Men: Layla Jenner Starts Sucking Her Stepdad's Cock")
@@ -957,5 +951,60 @@ data-videoid="92727247" id="pic_92727247"
         assert_eq!(rel.data[0].link, build_xvideos_url(&rel.data[0].id));
         assert_eq!(rel.data[0].views.as_deref(), Some("120k"));
         assert_eq!(rel.data[0].rating.as_deref(), Some("91%"));
+    }
+
+    #[test]
+    fn test_video_id_is_canonical_and_valid() {
+        assert_eq!(
+            video_id("/video.olhffcif519/she_had_nowhere_else_to_go_that_night..").as_deref(),
+            Some("video.olhffcif519/she_had_nowhere_else_to_go_that_night")
+        );
+        assert_eq!(
+            video_id("/video.olmedfice42/pov..._my_busty_bbw._the_hottest").as_deref(),
+            Some("video.olmedfice42/pov____my_busty_bbw__the_hottest")
+        );
+        assert_eq!(
+            video_id("/video.olmflub1db5/60480994/THUMBNUM/he_finished.").as_deref(),
+            Some("video.olmflub1db5/he_finished")
+        );
+        assert_eq!(
+            video_id("/video.olpemcf136e/60479290/0/a_taste").as_deref(),
+            Some("video.olpemcf136e/a_taste")
+        );
+        assert_eq!(
+            video_id("video12345/some_title").as_deref(),
+            Some("video12345/some_title")
+        );
+        assert_eq!(video_id("/c/Amateur-65"), None);
+        assert_eq!(video_id("/video.olhffcif519"), None);
+        assert_eq!(video_id("/video./x"), None);
+        for id in [
+            "/video.olhffcif519/a..",
+            "/video.olmedfice42/pov..._x._y",
+            "/video.olmflub1db5/60480994/0/x.",
+        ] {
+            let id = video_id(id).unwrap();
+            assert!(crate::util::is_valid_id(&id), "{id}");
+            assert!(build_xvideos_url(&id).starts_with("https://www.xvideos.com/video"));
+        }
+    }
+
+    #[test]
+    fn test_dotted_slugs_become_valid_ids_in_list_related_and_uploader() {
+        let list = r##"<div class="mozaique cust-nb-cols"><div id="video_olhffcif519" class="frame-block thumb-block"><div class="thumb"><a href="/video.olhffcif519/60480994/0/she_had_nowhere.."><img data-src="https://thumb/x.jpg" data-videoid="1" /></a></div><div class="thumb-under"><p class="title"><a href="/video.olhffcif519/60480994/0/she_had_nowhere.." title="She had nowhere">She had nowhere</a></p></div></div></div>"##;
+        let res = parse_xvideos_list(list.as_bytes(), "u", 1).expect("list");
+        assert_eq!(res.data[0].id, "video.olhffcif519/she_had_nowhere");
+        assert_list_items(&res);
+
+        let related = br##"<script>var video_related=[{"id":1,"u":"\/video.olmedfice42\/pov..._x._","i":"https:\/\/i","t":"T","d":"5min","r":"91%","n":"1k"},{"id":2,"u":"\/c\/nope","i":"https:\/\/i","t":"T","d":"5min","r":"91%","n":"1k"}];</script>"##;
+        let res = parse_xvideos_related(related, "u").expect("related");
+        assert_eq!(res.data.len(), 1);
+        assert_eq!(res.data[0].id, "video.olmedfice42/pov____x__");
+        assert_list_items(&res);
+
+        let json = br#"{"videos":[{"eid":"abc","u":"/prof-video-click/upload/a/abc/slug...","tf":"T","i":"https://i"}]}"#;
+        let res = parse_xvideos_uploader(json, "u").expect("uploader");
+        assert_eq!(res.data[0].id, "video.abc/slug");
+        assert_list_items(&res);
     }
 }

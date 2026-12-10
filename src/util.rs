@@ -237,6 +237,10 @@ pub(crate) fn iso_date(raw: &str) -> &str {
     }
 }
 
+pub(crate) fn text_of(el: scraper::ElementRef<'_>) -> Option<String> {
+    absent(&el.text().collect::<String>())
+}
+
 /// Validates that an ID query is safe against URL query injection / path traversal (PRD J6)
 pub fn is_valid_id(id: &str) -> bool {
     let clean = id.trim();

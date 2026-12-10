@@ -4,11 +4,11 @@ use crate::model::{
     CategoriesResponse, Category, SearchItem, SearchResponse, StringOrNum, Uploader, VideoDetails,
     VideoResponse,
 };
-use crate::providers::listing::is_valid_path_id;
+use crate::providers::listing::{canonical_video_id, is_alnum_token, is_valid_path_id};
 use crate::util::{
     absent, capture_group, decode_entities, elem_first, is_valid_id, iso_date, second_to_minute,
     select_all, select_first, slice_before_footer, slice_head_meta, slice_list_window,
-    slice_tag_window, static_regex, static_selector,
+    slice_tag_window, static_regex, static_selector, text_of,
 };
 use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
@@ -125,35 +125,11 @@ struct XnxxMenuCategory {
     kind: String,
 }
 
-/// Canonical `video-{eid}/{slug}` id, also for today's selection's
-/// `video-{eid}/{n}/{THUMBNUM|n}/{slug}` hrefs. XNXX redirects any slug to the real one, so
-/// characters `is_valid_id` rejects (trailing or doubled dots, spaces) are replaced.
+/// Canonical `video-{eid}/{slug}` id; see `listing::canonical_video_id`.
 pub fn video_id(href: &str) -> Option<String> {
-    let mut segments = href.trim_matches('/').split('/');
-    let first = segments.next().filter(|s| {
-        s.strip_prefix("video-")
-            .is_some_and(|eid| !eid.is_empty() && eid.bytes().all(|b| b.is_ascii_alphanumeric()))
-    })?;
-    let slug: String = segments
-        .next_back()?
-        .trim_end_matches('.')
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if slug.is_empty() {
-        return None;
-    }
-    Some(format!("{first}/{slug}"))
-}
-
-fn text_of(el: ElementRef<'_>) -> Option<String> {
-    absent(&el.text().collect::<String>())
+    canonical_video_id(href, |head| {
+        head.strip_prefix("video-").is_some_and(is_alnum_token)
+    })
 }
 
 fn own_text(el: ElementRef<'_>) -> Option<String> {
@@ -543,7 +519,7 @@ pub fn parse_xnxx_related(body: &[u8], url: &str) -> Result<SearchResponse, AppE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::listing::is_valid_path_id;
+    use crate::providers::test_support::assert_no_none;
 
     #[test]
     fn test_xnxx_static_patterns_compile() {
@@ -576,15 +552,6 @@ mod tests {
         assert!(RE_CURRENT_PAGE.is_some());
         assert!(RE_METADATA_VIEWS.is_some());
         assert!(RE_LD_VIEWS.is_some());
-    }
-
-    fn assert_no_none(value: &serde_json::Value) {
-        match value {
-            serde_json::Value::String(s) => assert!(s != "None" && !s.is_empty(), "{value}"),
-            serde_json::Value::Array(items) => items.iter().for_each(assert_no_none),
-            serde_json::Value::Object(map) => map.values().for_each(assert_no_none),
-            _ => {}
-        }
     }
 
     fn assert_list_items(res: &SearchResponse) {

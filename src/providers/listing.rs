@@ -85,6 +85,34 @@ pub fn is_valid_path_id(id: &str, kinds: &[&str]) -> bool {
         && segments.next().is_some_and(|slug| !slug.is_empty())
 }
 
+pub fn is_alnum_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Canonical `{head}/{slug}` id for `video<id>/…/{slug}` hrefs, `head_ok` accepting the first
+/// segment. Both sites redirect any slug to the real one, so characters `is_valid_id`
+/// rejects (trailing or doubled dots, spaces) are replaced instead of kept.
+pub fn canonical_video_id(href: &str, head_ok: impl Fn(&str) -> bool) -> Option<String> {
+    let mut segments = href.trim_matches('/').split('/');
+    let head = segments.next().filter(|s| head_ok(s))?;
+    let slug: String = segments
+        .next_back()?
+        .trim_end_matches('.')
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if slug.is_empty() {
+        return None;
+    }
+    Some(format!("{head}/{slug}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
