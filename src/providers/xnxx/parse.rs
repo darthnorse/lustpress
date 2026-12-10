@@ -4,11 +4,14 @@ use crate::model::{
     CategoriesResponse, Category, SearchItem, SearchResponse, StringOrNum, Uploader, VideoDetails,
     VideoResponse,
 };
-use crate::providers::listing::{canonical_video_id, is_alnum_token, is_valid_path_id};
+use crate::providers::listing::{
+    canonical_video_id, categories_response, is_alnum_token, is_valid_path_id,
+    parse_account_videos, parse_paged_list,
+};
 use crate::util::{
-    absent, capture_group, decode_entities, elem_first, is_valid_id, iso_date, second_to_minute,
-    select_all, select_first, slice_before_footer, slice_head_meta, slice_list_window,
-    slice_tag_window, static_regex, static_selector, text_of,
+    absent, capture_group, elem_first, is_valid_id, iso_date, second_to_minute, select_all,
+    select_first, slice_before_footer, slice_head_meta, slice_list_window, slice_tag_window,
+    static_regex, static_selector, text_of,
 };
 use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
@@ -63,8 +66,6 @@ static RE_VIDEO_HLS: LazyLock<Option<Regex>> =
 static RE_VIDEO_RELATED: LazyLock<Option<Regex>> =
     LazyLock::new(|| static_regex(r#"(?s)var video_related\s*=\s*(\[.*?\]);"#));
 static RE_IFRAME_SRC: LazyLock<Option<Regex>> = LazyLock::new(|| static_regex(r#"src="([^"]+)""#));
-static RE_CURRENT_PAGE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| static_regex(r#"<a class="(?:active|current)" href=""[^>]*>(\d+)<"#));
 static RE_METADATA_VIEWS: LazyLock<Option<Regex>> =
     LazyLock::new(|| static_regex(r"-\s*(\d[\d,]*)\s*$"));
 static RE_LD_VIEWS: LazyLock<Option<Regex>> =
@@ -85,32 +86,6 @@ pub struct XnxxRelatedRaw {
     #[serde(default)]
     pub r: String,
     pub id: Option<StringOrNum>,
-}
-
-#[derive(Debug, Deserialize)]
-struct XnxxAccountVideos {
-    #[serde(default)]
-    videos: Vec<XnxxAccountVideo>,
-}
-
-#[derive(Debug, Deserialize)]
-struct XnxxAccountVideo {
-    #[serde(default)]
-    eid: String,
-    #[serde(default)]
-    u: String,
-    #[serde(default)]
-    i: String,
-    #[serde(default)]
-    tf: String,
-    #[serde(default)]
-    t: String,
-    #[serde(default)]
-    d: String,
-    #[serde(default)]
-    n: String,
-    #[serde(default)]
-    r: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -381,34 +356,8 @@ fn extract_xnxx_list_items(document: &Html) -> Vec<SearchItem> {
         .collect()
 }
 
-fn shown_page(html: &str) -> Option<u32> {
-    capture_group(&RE_CURRENT_PAGE, html, 1).and_then(|n| n.parse().ok())
-}
-
 pub fn parse_xnxx_list(body: &[u8], url: &str, page: u32) -> Result<SearchResponse, AppError> {
-    let html_str = String::from_utf8_lossy(body);
-    let clamped_past_end = shown_page(&html_str).is_some_and(|shown| shown < page);
-
-    let items = if clamped_past_end {
-        Vec::new()
-    } else {
-        let sliced = slice_xnxx_search(&html_str);
-        let mut items = {
-            let document = Html::parse_document(sliced);
-            extract_xnxx_list_items(&document)
-        };
-        if items.is_empty() && sliced.len() < html_str.len() {
-            let full_doc = Html::parse_document(&html_str);
-            items = extract_xnxx_list_items(&full_doc);
-        }
-        items
-    };
-
-    Ok(SearchResponse {
-        success: true,
-        data: items,
-        source: url.to_string(),
-    })
+    parse_paged_list(body, url, page, slice_xnxx_search, extract_xnxx_list_items)
 }
 
 pub fn parse_xnxx_categories(body: &[u8], url: &str) -> Result<CategoriesResponse, AppError> {
@@ -440,45 +389,17 @@ pub fn parse_xnxx_categories(body: &[u8], url: &str) -> Result<CategoriesRespons
             })
         })
         .collect();
-
-    if data.is_empty() {
-        return Err(AppError::Scraper("No categories found".to_string()));
-    }
-
-    Ok(CategoriesResponse {
-        success: true,
-        data,
-        source: url.to_string(),
-    })
+    categories_response(data, url)
 }
 
 pub fn parse_xnxx_uploader(body: &[u8], url: &str) -> Result<SearchResponse, AppError> {
-    let listing: XnxxAccountVideos = serde_json::from_slice(body)
-        .map_err(|e| AppError::Scraper(format!("Failed to parse uploader videos JSON: {e}")))?;
-
-    let data = listing
-        .videos
-        .into_iter()
-        .filter_map(|video| {
-            let slug = video.u.rsplit('/').next()?;
-            let id = video_id(&format!("video-{}/{slug}", video.eid))?;
-            Some(SearchItem {
-                title: absent(&decode_entities(&video.tf)).or_else(|| absent(&video.t)),
-                image: absent(&video.i),
-                duration: absent(&video.d),
-                rating: absent(&video.r),
-                views: absent(&video.n),
-                video: Some(format!("{BASE_URL}/embedframe/{}", video.eid)),
-                ..video_item(id)
-            })
-        })
-        .collect();
-
-    Ok(SearchResponse {
-        success: true,
-        data,
-        source: url.to_string(),
-    })
+    parse_account_videos(
+        body,
+        url,
+        BASE_URL,
+        |eid, slug| video_id(&format!("video-{eid}/{slug}")),
+        build_xnxx_url,
+    )
 }
 
 pub fn parse_xnxx_related(body: &[u8], url: &str) -> Result<SearchResponse, AppError> {
@@ -549,7 +470,6 @@ mod tests {
         assert!(RE_VIDEO_HLS.is_some());
         assert!(RE_VIDEO_RELATED.is_some());
         assert!(RE_IFRAME_SRC.is_some());
-        assert!(RE_CURRENT_PAGE.is_some());
         assert!(RE_METADATA_VIEWS.is_some());
         assert!(RE_LD_VIEWS.is_some());
     }
@@ -950,7 +870,15 @@ id="pic_92803261" /></a></div></div><div class="uploader"><a href="/porn-maker/o
                 .is_empty()
         );
         assert!(parse_xnxx_uploader(b"<html>", "u").is_err());
-        let json = br#"{"videos":[{"u":"/x"},{"eid":"","u":"/prof-video-click/upload/a/e/slug"},{"eid":"abc","u":"/prof-video-click/upload/a/e/slug","tf":"T","i":"https://i"}]}"#;
+        assert!(matches!(
+            parse_xnxx_uploader(br#"{"result":false,"code":403}"#, "u"),
+            Err(AppError::Scraper(_))
+        ));
+        assert!(matches!(
+            parse_xnxx_uploader(br#"{"error":"blocked"}"#, "u"),
+            Err(AppError::Scraper(_))
+        ));
+        let json = br#"{"result":true,"videos":[{"u":"/x"},{"eid":"","u":"/prof-video-click/upload/a/e/slug"},{"eid":"abc","u":"/prof-video-click/upload/a/e/slug","tf":"T","i":"https://i"}]}"#;
         let res = parse_xnxx_uploader(json, "u").expect("valid entries survive");
         assert_eq!(res.data.len(), 1);
         assert_eq!(res.data[0].id, "video-abc/slug");

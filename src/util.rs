@@ -58,6 +58,12 @@ pub fn select_all<'a>(
 
 /// Return the first matching child element for an optional compiled selector.
 #[inline]
+pub fn meta_content(doc: &scraper::Html, sel: &Option<scraper::Selector>) -> Option<String> {
+    select_first(doc, sel)
+        .and_then(|el| el.value().attr("content"))
+        .and_then(absent)
+}
+
 pub fn elem_first<'a>(
     el: &scraper::ElementRef<'a>,
     sel: &Option<scraper::Selector>,

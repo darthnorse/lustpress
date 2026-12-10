@@ -3,11 +3,12 @@ use crate::error::AppError;
 use crate::model::{
     CategoriesResponse, Category, SearchItem, SearchResponse, Uploader, VideoDetails, VideoResponse,
 };
-use crate::providers::listing::is_valid_path_id;
+use crate::providers::listing::{is_valid_path_id, parse_html_categories};
 use crate::util::{
-    absent, elem_all, elem_first, is_valid_id, long_date, second_to_minute, select_all,
-    select_first, slice_before_footer, slice_head_meta, slice_list_window, slice_tag_window,
-    static_selector, text_of,
+    absent, elem_all, elem_first, find_earliest_tag_marker, find_first_prioritized_tag_marker,
+    is_valid_id, long_date, meta_content, second_to_minute, select_all, select_first,
+    slice_before_footer, slice_head_meta, slice_list_window, slice_tag_window, static_selector,
+    text_of,
 };
 use scraper::{ElementRef, Html, Selector};
 use std::collections::HashSet;
@@ -112,10 +113,15 @@ pub(crate) fn slice_youporn_list(html: &str) -> &str {
     slice_list_window(slice_before_footer(html), YP_LIST_STARTS, YP_LIST_ENDS)
 }
 
-fn meta_content(doc: &Html, sel: &Option<Selector>) -> Option<String> {
-    select_first(doc, sel)
-        .and_then(|el| el.value().attr("content"))
-        .and_then(absent)
+/// The listing window when an end marker sits inside the first card (a placeholder card
+/// carrying its own pagination): the end is searched again after that card closes.
+fn slice_youporn_list_past_first_card(html: &str) -> Option<&str> {
+    let scope = slice_before_footer(html);
+    let start = find_first_prioritized_tag_marker(scope, 0, YP_LIST_STARTS)?;
+    let early_end = find_earliest_tag_marker(scope, start, YP_LIST_ENDS)?;
+    let resume = early_end + scope.get(early_end..)?.find("</article>")? + "</article>".len();
+    let end = find_earliest_tag_marker(scope, resume, YP_LIST_ENDS).unwrap_or(scope.len());
+    scope.get(start..end)
 }
 
 fn site_path(href: &str) -> &str {
@@ -286,13 +292,25 @@ fn extract_card(card: ElementRef<'_>) -> Option<SearchItem> {
     })
 }
 
-fn extract_list(html_str: &str) -> Vec<SearchItem> {
-    let document = Html::parse_document(slice_youporn_list(html_str));
+fn extract_cards(html: &str) -> Vec<SearchItem> {
+    let document = Html::parse_document(html);
     let mut seen = HashSet::new();
     select_all(&document, &SEL_CARD)
         .filter_map(extract_card)
         .filter(|item| seen.insert(item.id.clone()))
         .collect()
+}
+
+fn extract_list(html_str: &str) -> Vec<SearchItem> {
+    let sliced = slice_youporn_list(html_str);
+    let items = extract_cards(sliced);
+    if items.is_empty()
+        && let Some(wider) = slice_youporn_list_past_first_card(html_str)
+        && wider.len() > sliced.len()
+    {
+        return extract_cards(wider);
+    }
+    items
 }
 
 pub fn parse_youporn_list(body: &[u8], url: &str) -> Result<SearchResponse, AppError> {
@@ -344,30 +362,14 @@ fn extract_category(link: ElementRef<'_>) -> Option<Category> {
 }
 
 pub fn parse_youporn_categories(body: &[u8], url: &str) -> Result<CategoriesResponse, AppError> {
-    let html_str = String::from_utf8_lossy(body);
-    let sliced = slice_list_window(
-        &html_str,
+    parse_html_categories(
+        body,
+        url,
         &["id=\"categoryBoxWrapperAll\""],
         &["class=\"countries-list", "<footer"],
-    );
-    let mut seen = HashSet::new();
-    let data: Vec<Category> = {
-        let document = Html::parse_document(sliced);
-        select_all(&document, &SEL_CATEGORY)
-            .filter_map(extract_category)
-            .filter(|c| seen.insert(c.id.clone()))
-            .collect()
-    };
-
-    if data.is_empty() {
-        return Err(AppError::Scraper("No categories found".to_string()));
-    }
-
-    Ok(CategoriesResponse {
-        success: true,
-        data,
-        source: url.to_string(),
-    })
+        &SEL_CATEGORY,
+        extract_category,
+    )
 }
 
 #[cfg(test)]
@@ -845,6 +847,21 @@ RELATED_CARDS
                 .data
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn test_parse_youporn_list_recovers_after_pagination_in_a_placeholder_card() {
+        let html = page(
+            "MOST RECENT VIDEOS",
+            &format!(
+                r##"<article class="video-box pc"><div id="pagination">top</div></article>{YP_CARD_PORNSTAR}{YP_CARD_OLD}"##
+            ),
+            r##"<section class="js_related_channels carousel-wrapper">CARD_ELSEWHERE</section>"##,
+        )
+        .replace("CARD_ELSEWHERE", YP_CARD_ELSEWHERE);
+        assert!(!slice_youporn_list(&html).contains("189700021"));
+        let res = parse_youporn_list(html.as_bytes(), "u").expect("list");
+        assert_eq!(ids(&res), vec!["189700021", "17110457"]);
     }
 
     #[test]

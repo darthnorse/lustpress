@@ -4,9 +4,12 @@ use crate::model::{
     CategoriesResponse, Category, SearchItem, SearchResponse, StringOrNum, Uploader, VideoDetails,
     VideoResponse,
 };
-use crate::providers::listing::{canonical_video_id, is_alnum_token};
+use crate::providers::listing::{
+    canonical_video_id, categories_response, is_alnum_token, is_valid_path_id,
+    parse_account_videos, parse_paged_list,
+};
 use crate::util::{
-    absent, capture_group, decode_entities, elem_first, iso_date, second_to_minute, select_all,
+    absent, capture_group, elem_first, is_valid_id, iso_date, second_to_minute, select_all,
     select_first, slice_before_footer, slice_head_meta, slice_list_window, slice_tag_window,
     static_regex, static_selector, text_of,
 };
@@ -75,9 +78,6 @@ static RE_VIDEO_HLS: LazyLock<Option<Regex>> =
 static RE_VIDEO_RELATED: LazyLock<Option<Regex>> =
     LazyLock::new(|| static_regex(r#"(?s)var video_related\s*=\s*(\[.*?\]);"#));
 static RE_IFRAME_SRC: LazyLock<Option<Regex>> = LazyLock::new(|| static_regex(r#"src="([^"]+)""#));
-static RE_CURRENT_PAGE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| static_regex(r#"<a class="(?:active|current)" href=""[^>]*>(\d+)<"#));
-
 #[derive(Debug, Deserialize)]
 pub struct XvideosRelatedRaw {
     pub u: String,
@@ -87,32 +87,6 @@ pub struct XvideosRelatedRaw {
     pub n: String,
     pub r: String,
     pub id: Option<StringOrNum>,
-}
-
-#[derive(Debug, Deserialize)]
-struct XvideosAccountVideos {
-    #[serde(default)]
-    videos: Vec<XvideosAccountVideo>,
-}
-
-#[derive(Debug, Deserialize)]
-struct XvideosAccountVideo {
-    #[serde(default)]
-    eid: String,
-    #[serde(default)]
-    u: String,
-    #[serde(default)]
-    i: String,
-    #[serde(default)]
-    tf: String,
-    #[serde(default)]
-    t: String,
-    #[serde(default)]
-    d: String,
-    #[serde(default)]
-    n: String,
-    #[serde(default)]
-    r: String,
 }
 
 fn slice_xvideos_get_head(html: &str) -> Option<&str> {
@@ -183,12 +157,13 @@ fn extract_uploader(doc: &Html) -> Option<Uploader> {
         .trim_matches('/')
         .rsplit('/')
         .next()?;
-    if account.is_empty() {
+    let id = format!("{ACCOUNT_KIND}/{account}");
+    if !is_valid_path_id(&id, &[ACCOUNT_KIND]) {
         return None;
     }
     Some(Uploader {
         name: model_name(link).unwrap_or_else(|| account.to_string()),
-        id: format!("{ACCOUNT_KIND}/{account}"),
+        id,
     })
 }
 
@@ -427,34 +402,14 @@ fn extract_xvideos_search_items(document: &Html) -> Vec<SearchItem> {
     items
 }
 
-fn shown_page(html: &str) -> Option<u32> {
-    capture_group(&RE_CURRENT_PAGE, html, 1).and_then(|n| n.parse().ok())
-}
-
 pub fn parse_xvideos_list(body: &[u8], url: &str, page: u32) -> Result<SearchResponse, AppError> {
-    let html_str = String::from_utf8_lossy(body);
-    let clamped_past_end = shown_page(&html_str).is_some_and(|shown| shown < page);
-
-    let items = if clamped_past_end {
-        Vec::new()
-    } else {
-        let sliced = slice_xvideos_search(&html_str);
-        let mut items = {
-            let document = Html::parse_document(sliced);
-            extract_xvideos_search_items(&document)
-        };
-        if items.is_empty() && sliced.len() < html_str.len() {
-            let full_doc = Html::parse_document(&html_str);
-            items = extract_xvideos_search_items(&full_doc);
-        }
-        items
-    };
-
-    Ok(SearchResponse {
-        success: true,
-        data: items,
-        source: url.to_string(),
-    })
+    parse_paged_list(
+        body,
+        url,
+        page,
+        slice_xvideos_search,
+        extract_xvideos_search_items,
+    )
 }
 
 pub fn parse_xvideos_categories(body: &[u8], url: &str) -> Result<CategoriesResponse, AppError> {
@@ -468,57 +423,23 @@ pub fn parse_xvideos_categories(body: &[u8], url: &str) -> Result<CategoriesResp
             .filter_map(|a| {
                 let id = a.value().attr("href")?.strip_prefix("/c/")?;
                 Some(Category {
-                    id: absent(id)?,
+                    id: is_valid_id(id).then(|| id.to_string())?,
                     name: text_of(a)?,
                 })
             })
             .collect()
     };
-
-    if data.is_empty() {
-        return Err(AppError::Scraper("No categories found".to_string()));
-    }
-
-    Ok(CategoriesResponse {
-        success: true,
-        data,
-        source: url.to_string(),
-    })
+    categories_response(data, url)
 }
 
 pub fn parse_xvideos_uploader(body: &[u8], url: &str) -> Result<SearchResponse, AppError> {
-    let listing: XvideosAccountVideos = serde_json::from_slice(body)
-        .map_err(|e| AppError::Scraper(format!("Failed to parse uploader videos JSON: {e}")))?;
-
-    let data = listing
-        .videos
-        .into_iter()
-        .filter_map(|video| {
-            if video.eid.is_empty() {
-                return None;
-            }
-            let slug = video.u.rsplit('/').next().filter(|s| !s.is_empty())?;
-            let id = video_id(&format!("video.{}/{slug}", video.eid))?;
-            let title = absent(&decode_entities(&video.tf)).or_else(|| absent(&video.t));
-            Some(SearchItem {
-                link: build_xvideos_url(&id),
-                id,
-                title,
-                image: absent(&video.i),
-                duration: absent(&video.d),
-                rating: absent(&video.r),
-                views: absent(&video.n),
-                uploader: None,
-                video: Some(format!("{BASE_URL}/embedframe/{}", video.eid)),
-            })
-        })
-        .collect();
-
-    Ok(SearchResponse {
-        success: true,
-        data,
-        source: url.to_string(),
-    })
+    parse_account_videos(
+        body,
+        url,
+        BASE_URL,
+        |eid, slug| video_id(&format!("video.{eid}/{slug}")),
+        build_xvideos_url,
+    )
 }
 
 pub fn parse_xvideos_related(body: &[u8], url: &str) -> Result<SearchResponse, AppError> {
@@ -597,7 +518,6 @@ mod tests {
         assert!(SEL_CARD_V4_TITLE.is_some());
         assert!(SEL_CARD_V4_VIEWS.is_some());
         assert!(SEL_CATEGORY_LINK.is_some());
-        assert!(RE_CURRENT_PAGE.is_some());
     }
 
     fn assert_list_items(res: &SearchResponse) {
@@ -780,6 +700,33 @@ data-videoid="92727247" id="pic_92727247"
     }
 
     #[test]
+    fn test_parse_xvideos_uploader_other_failures_are_errors() {
+        for body in [
+            &br#"{"main_cats":false,"result":false,"code":403}"#[..],
+            br#"{"main_cats":false,"result":false}"#,
+            br#"{"error":"blocked"}"#,
+        ] {
+            assert!(
+                matches!(parse_xvideos_uploader(body, "u"), Err(AppError::Scraper(_))),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn test_xvideos_ids_the_routes_reject_are_dropped() {
+        let cats = XVIDEOS_CATEGORIES_HTML.replace("/c/AI-239", "/c/AI?x=1");
+        let res = parse_xvideos_categories(cats.as_bytes(), "u").expect("cats");
+        assert!(res.data.iter().all(|c| c.name != "AI"));
+
+        let html = Html::parse_document(
+            r#"<ul><li class="main-uploader"><a href="/team..skeet"><span class="name">T</span></a></li></ul>"#,
+        );
+        assert!(extract_uploader(&html).is_none());
+    }
+
+    #[test]
     fn test_parse_xvideos_get_without_og_tags_is_an_error() {
         let html = "<html><head><title>x</title></head><body><div id=\"v-views\"><strong class=\"mobile-hide\">1</strong></div></body></html>";
         assert!(matches!(
@@ -790,7 +737,7 @@ data-videoid="92727247" id="pic_92727247"
 
     #[test]
     fn test_parse_xvideos_uploader_skips_malformed_entries() {
-        let json = br#"{"videos":[{"u":"/x"},{"eid":"","u":"/prof-video-click/upload/a/e/slug"},{"eid":"abc","u":"/prof-video-click/upload/a/abc/slug","tf":"T","i":"https://i"}]}"#;
+        let json = br#"{"result":true,"videos":[{"u":"/x"},{"eid":"","u":"/prof-video-click/upload/a/e/slug"},{"eid":"abc","u":"/prof-video-click/upload/a/abc/slug","tf":"T","i":"https://i"}]}"#;
         let res = parse_xvideos_uploader(json, "u").expect("valid entries survive");
         assert_eq!(res.data.len(), 1);
         assert_eq!(res.data[0].id, "video.abc/slug");
@@ -1002,7 +949,7 @@ data-videoid="92727247" id="pic_92727247"
         assert_eq!(res.data[0].id, "video.olmedfice42/pov____x__");
         assert_list_items(&res);
 
-        let json = br#"{"videos":[{"eid":"abc","u":"/prof-video-click/upload/a/abc/slug...","tf":"T","i":"https://i"}]}"#;
+        let json = br#"{"result":true,"videos":[{"eid":"abc","u":"/prof-video-click/upload/a/abc/slug...","tf":"T","i":"https://i"}]}"#;
         let res = parse_xvideos_uploader(json, "u").expect("uploader");
         assert_eq!(res.data[0].id, "video.abc/slug");
         assert_list_items(&res);

@@ -454,6 +454,23 @@ impl FetchService {
         T: serde::Serialize + serde::de::DeserializeOwned,
         F: FnOnce(&[u8]) -> Result<T, AppError>,
     {
+        self.fetch_parsed_if(cache_key, url, parse_fn, |_| true)
+            .await
+    }
+
+    /// `fetch_parsed` that returns a parsed value failing `cache_if` without caching it.
+    pub async fn fetch_parsed_if<T, F, C>(
+        &self,
+        cache_key: &str,
+        url: &str,
+        parse_fn: F,
+        cache_if: C,
+    ) -> Result<T, AppError>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+        F: FnOnce(&[u8]) -> Result<T, AppError>,
+        C: FnOnce(&T) -> bool,
+    {
         let cacheable = !url.contains("/random") && !cache_key.contains("/random");
         if cacheable
             && let Some(cached) = self.cache.get(cache_key).await
@@ -466,7 +483,10 @@ impl FetchService {
         let parsed = parse_fn(&raw_bytes)?;
         drop(raw_bytes);
 
-        if cacheable && let Ok(json_bytes) = serde_json::to_vec(&parsed) {
+        if cacheable
+            && cache_if(&parsed)
+            && let Ok(json_bytes) = serde_json::to_vec(&parsed)
+        {
             self.cache.set(cache_key, &json_bytes).await;
         }
 

@@ -3,14 +3,13 @@ use crate::error::AppError;
 use crate::model::{
     CategoriesResponse, Category, SearchItem, SearchResponse, Uploader, VideoDetails, VideoResponse,
 };
-use crate::providers::listing::{is_alnum_token, is_valid_path_id};
+use crate::providers::listing::{is_alnum_token, is_valid_path_id, parse_html_categories};
 use crate::util::{
     absent, elem_first, find_earliest_tag_marker, find_first_prioritized_tag_marker, is_valid_id,
-    iso_date, second_to_minute, select_all, select_first, slice_head_meta, slice_list_window,
-    slice_tag_window, static_selector, text_of,
+    iso_date, meta_content, second_to_minute, select_all, select_first, slice_head_meta,
+    slice_list_window, slice_tag_window, static_selector, text_of,
 };
 use scraper::{ElementRef, Html, Selector};
-use std::collections::HashSet;
 use std::sync::LazyLock;
 
 static SEL_CANONICAL: LazyLock<Option<Selector>> =
@@ -87,6 +86,12 @@ const PH_LIST_ENDS: &[&str] = &[
     "id=\"footer\"",
 ];
 
+const PH_FOOTER: &[&str] = &["<footer", "id=\"footer\""];
+
+/// Rows outside the main grid that carry video cards of their own.
+const PH_SECONDARY_SECTIONS: &[&str] =
+    &["pornInLangWrapper", "bottomSection", "sideBarSubscriptions"];
+
 pub const SEARCH_CATEGORY_PREFIX: &str = "search/";
 
 /// Slices PornHub watch-page HTML before sidebars, recommendations, comments, and footer bloat.
@@ -148,12 +153,6 @@ fn viewkey(href: &str) -> Option<&str> {
 
 fn canonical_key(href: &str) -> Option<&str> {
     viewkey(href).or_else(|| href.rsplit('/').next().filter(|key| is_alnum_token(key)))
-}
-
-fn meta_content(doc: &Html, sel: &Option<Selector>) -> Option<String> {
-    select_first(doc, sel)
-        .and_then(|el| el.value().attr("content"))
-        .and_then(absent)
 }
 
 fn extract_upload_date(head_doc: &Html) -> Option<String> {
@@ -258,6 +257,14 @@ fn in_header_dropdown(card: ElementRef<'_>) -> bool {
         .any(|el| el.value().classes().any(|c| c.starts_with("dropdown")))
 }
 
+fn in_secondary_section(card: ElementRef<'_>) -> bool {
+    card.ancestors().filter_map(ElementRef::wrap).any(|el| {
+        el.value()
+            .classes()
+            .any(|c| PH_SECONDARY_SECTIONS.contains(&c))
+    })
+}
+
 fn card_image(card: &ElementRef<'_>) -> Option<String> {
     let img = elem_first(card, &SEL_CARD_IMG)?;
     ["src", "data-mediumthumb", "data-thumb_url", "data-src"]
@@ -298,6 +305,26 @@ fn extract_cards(html: &str) -> Vec<SearchItem> {
         .collect()
 }
 
+fn extract_grid_cards(html: &str) -> Vec<SearchItem> {
+    let document = Html::parse_document(html);
+    select_all(&document, &SEL_CARD)
+        .filter(|card| !in_secondary_section(*card))
+        .filter_map(extract_card)
+        .collect()
+}
+
+/// Re-reads the grid up to the footer when an end marker cut it short, keeping out the
+/// rows after it (search bottom rows, "videos in your language", sidebar subscriptions).
+fn extract_list(html_str: &str) -> Vec<SearchItem> {
+    let sliced = slice_pornhub_list(html_str);
+    let items = extract_grid_cards(sliced);
+    let to_footer = slice_list_window(html_str, PH_LIST_STARTS, PH_FOOTER);
+    if items.is_empty() && sliced.len() < to_footer.len() {
+        return extract_grid_cards(to_footer);
+    }
+    items
+}
+
 fn extract_with_fallback(html_str: &str, sliced: &str) -> Vec<SearchItem> {
     let items = extract_cards(sliced);
     if items.is_empty() && sliced.len() < html_str.len() {
@@ -308,7 +335,7 @@ fn extract_with_fallback(html_str: &str, sliced: &str) -> Vec<SearchItem> {
 
 pub fn parse_pornhub_list(body: &[u8], url: &str) -> Result<SearchResponse, AppError> {
     let html_str = String::from_utf8_lossy(body);
-    let data = extract_with_fallback(&html_str, slice_pornhub_list(&html_str));
+    let data = extract_list(&html_str);
     Ok(SearchResponse {
         success: true,
         data,
@@ -331,7 +358,7 @@ pub fn parse_pornhub_related(body: &[u8], url: &str) -> Result<SearchResponse, A
 
 fn category_id(item: &ElementRef<'_>, href: &str) -> Option<String> {
     let id = match href.strip_prefix("/video/search?search=") {
-        Some(term) => format!("{SEARCH_CATEGORY_PREFIX}{term}"),
+        Some(term) => format!("{SEARCH_CATEGORY_PREFIX}{}", term.replace('+', "-")),
         None => item.value().attr("data-category")?.trim().to_string(),
     };
     is_valid_id(&id).then_some(id)
@@ -346,30 +373,14 @@ fn extract_category(item: ElementRef<'_>) -> Option<Category> {
 }
 
 pub fn parse_pornhub_categories(body: &[u8], url: &str) -> Result<CategoriesResponse, AppError> {
-    let html_str = String::from_utf8_lossy(body);
-    let sliced = slice_list_window(
-        &html_str,
+    parse_html_categories(
+        body,
+        url,
         &["class=\"categoriesListSection"],
-        &["<footer", "id=\"footer\""],
-    );
-    let mut seen = HashSet::new();
-    let data: Vec<Category> = {
-        let document = Html::parse_document(sliced);
-        select_all(&document, &SEL_CATEGORY)
-            .filter_map(extract_category)
-            .filter(|c| seen.insert(c.id.clone()))
-            .collect()
-    };
-
-    if data.is_empty() {
-        return Err(AppError::Scraper("No categories found".to_string()));
-    }
-
-    Ok(CategoriesResponse {
-        success: true,
-        data,
-        source: url.to_string(),
-    })
+        PH_FOOTER,
+        &SEL_CATEGORY,
+        extract_category,
+    )
 }
 
 #[cfg(test)]
@@ -904,11 +915,50 @@ mod tests {
                 ("37", "18-25"),
                 ("search/ai", "Ai"),
                 ("3", "Amateur"),
+                ("search/big-reaction", "Big Reaction"),
             ]
         );
         assert!(res.data.iter().all(|c| crate::util::is_valid_id(&c.id)));
         assert_no_none(&serde_json::to_value(&res).unwrap());
         assert!(parse_pornhub_categories(b"<html></html>", "u").is_err());
+    }
+
+    #[test]
+    fn test_pornhub_search_categories_round_trip_to_their_search() {
+        use crate::providers::listing::WebSite;
+        use crate::providers::pornhub::Site;
+
+        let res = parse_pornhub_categories(PH_CATEGORIES_HTML.as_bytes(), "u").expect("cats");
+        for (id, href) in [
+            ("search/ai", "/video/search?search=ai"),
+            ("search/big-reaction", "/video/search?search=big+reaction"),
+        ] {
+            assert!(res.data.iter().any(|c| c.id == id), "{id}");
+            assert!(PH_CATEGORIES_HTML.contains(&format!("href=\"{href}\"")));
+            assert_eq!(Site::category_url(id, 1), format!("{BASE_URL}{href}"));
+        }
+    }
+
+    #[test]
+    fn test_parse_pornhub_empty_grid_ignores_secondary_sections() {
+        for after_list in [
+            search_bottom_section(),
+            in_lang_section(),
+            users_more_button(),
+        ] {
+            let html = page(
+                r#"<ul id="videoSearchResult" class="videos">"#,
+                "",
+                &after_list,
+            );
+            assert!(
+                parse_pornhub_list(html.as_bytes(), "u")
+                    .expect("empty grid")
+                    .data
+                    .is_empty(),
+                "{after_list}"
+            );
+        }
     }
 
     #[test]

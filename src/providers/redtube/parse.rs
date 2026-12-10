@@ -3,14 +3,13 @@ use crate::error::AppError;
 use crate::model::{
     CategoriesResponse, Category, SearchItem, SearchResponse, Uploader, VideoDetails, VideoResponse,
 };
-use crate::providers::listing::{is_alnum_token, is_valid_path_id};
+use crate::providers::listing::{is_alnum_token, is_valid_path_id, parse_html_categories};
 use crate::util::{
-    absent, elem_first, is_valid_id, long_date, second_to_minute, select_all, select_first,
-    slice_before_footer, slice_head_meta, slice_list_window, slice_tag_window, static_selector,
-    text_of,
+    absent, elem_first, is_valid_id, long_date, meta_content, second_to_minute, select_all,
+    select_first, slice_before_footer, slice_head_meta, slice_list_window, slice_tag_window,
+    static_selector, text_of,
 };
 use scraper::{ElementRef, Html, Selector};
-use std::collections::HashSet;
 use std::sync::LazyLock;
 
 static SEL_CANONICAL: LazyLock<Option<Selector>> =
@@ -119,12 +118,6 @@ fn slice_redtube_get_details(html: &str) -> Option<&str> {
 /// playlist, pornstar and channel rows, pagination, footer and the side menu panels after it.
 pub(crate) fn slice_redtube_list(html: &str) -> &str {
     slice_list_window(html, RT_LIST_STARTS, RT_LIST_ENDS)
-}
-
-fn meta_content(doc: &Html, sel: &Option<Selector>) -> Option<String> {
-    select_first(doc, sel)
-        .and_then(|el| el.value().attr("content"))
-        .and_then(absent)
 }
 
 fn video_id(href: &str) -> Option<String> {
@@ -344,30 +337,14 @@ fn extract_category(item: ElementRef<'_>) -> Option<Category> {
 }
 
 pub fn parse_redtube_categories(body: &[u8], url: &str) -> Result<CategoriesResponse, AppError> {
-    let html_str = String::from_utf8_lossy(body);
-    let sliced = slice_list_window(
-        &html_str,
+    parse_html_categories(
+        body,
+        url,
         &["id=\"categories_list_block\""],
         &["id=\"footer_wrapper\"", "<footer"],
-    );
-    let mut seen = HashSet::new();
-    let data: Vec<Category> = {
-        let document = Html::parse_document(sliced);
-        select_all(&document, &SEL_CATEGORY)
-            .filter_map(extract_category)
-            .filter(|c| seen.insert(c.id.clone()))
-            .collect()
-    };
-
-    if data.is_empty() {
-        return Err(AppError::Scraper("No categories found".to_string()));
-    }
-
-    Ok(CategoriesResponse {
-        success: true,
-        data,
-        source: url.to_string(),
-    })
+        &SEL_CATEGORY,
+        extract_category,
+    )
 }
 
 #[cfg(test)]

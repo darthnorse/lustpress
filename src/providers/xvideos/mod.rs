@@ -3,7 +3,7 @@ pub mod parse;
 use crate::error::{AppError, SafeQuery};
 use crate::model::{CategoriesResponse, SearchResponse, VideoResponse};
 use crate::providers::listing::{
-    IdPageQuery, PageQuery, fetch_list, is_valid_path_id, paged, parse_page, previous_month,
+    Newest, WebSite, fetch_site_list, paged, parse_page, previous_month, web_routes,
 };
 use crate::state::AppState;
 use crate::util::{encode_query, is_valid_id};
@@ -34,24 +34,8 @@ pub fn build_xvideos_url(id: &str) -> String {
     }
 }
 
-fn front_url(page: u32) -> String {
-    if page <= 1 {
-        format!("{BASE_URL}/")
-    } else {
-        format!("{BASE_URL}/new/{}", page - 1)
-    }
-}
-
-fn top_url(month: &str, page: u32) -> String {
+fn top_url_for(month: &str, page: u32) -> String {
     paged(format!("{BASE_URL}/best/{month}"), page)
-}
-
-fn category_url(id: &str, page: u32) -> String {
-    paged(format!("{BASE_URL}/c/{id}"), page)
-}
-
-fn uploader_url(id: &str, page: u32) -> String {
-    format!("{BASE_URL}/{id}/videos/new/{}", page.saturating_sub(1))
 }
 
 fn search_url(key: &str, page: u32) -> String {
@@ -72,68 +56,58 @@ pub async fn fetch_get(state: &AppState, id: &str) -> Result<VideoResponse, AppE
         .await
 }
 
+pub struct Site;
+
+impl WebSite for Site {
+    const KINDS: &'static [&'static str] = KINDS;
+
+    fn front_url(page: u32) -> String {
+        if page <= 1 {
+            format!("{BASE_URL}/")
+        } else {
+            format!("{BASE_URL}/new/{}", page - 1)
+        }
+    }
+
+    fn newest(_page: u32) -> Newest {
+        Newest::Unavailable(format!("{BASE_URL}/new"))
+    }
+
+    fn top_url(page: u32) -> String {
+        top_url_for(&previous_month(Utc::now().date_naive()), page)
+    }
+
+    fn category_url(id: &str, page: u32) -> String {
+        paged(format!("{BASE_URL}/c/{id}"), page)
+    }
+
+    fn uploader_url(id: &str, page: u32) -> String {
+        format!("{BASE_URL}/{id}/videos/new/{}", page.saturating_sub(1))
+    }
+
+    fn categories_url() -> String {
+        format!("{BASE_URL}/")
+    }
+
+    fn parse_list(body: &[u8], url: &str, page: u32) -> Result<SearchResponse, AppError> {
+        parse::parse_xvideos_list(body, url, page)
+    }
+
+    fn parse_uploader(body: &[u8], url: &str, _page: u32) -> Result<SearchResponse, AppError> {
+        parse::parse_xvideos_uploader(body, url)
+    }
+
+    fn parse_categories(body: &[u8], url: &str) -> Result<CategoriesResponse, AppError> {
+        parse::parse_xvideos_categories(body, url)
+    }
+}
+
 pub async fn fetch_search(
     state: &AppState,
     key: &str,
     page: u32,
 ) -> Result<SearchResponse, AppError> {
-    let url = search_url(key, page);
-    fetch_list(&state.fetch, &url, page, false, |b| {
-        parse::parse_xvideos_list(b, &url, page)
-    })
-    .await
-}
-
-pub async fn fetch_front(state: &AppState, page: u32) -> Result<SearchResponse, AppError> {
-    let url = front_url(page);
-    fetch_list(&state.fetch, &url, page, true, |b| {
-        parse::parse_xvideos_list(b, &url, page)
-    })
-    .await
-}
-
-pub async fn fetch_top(state: &AppState, page: u32) -> Result<SearchResponse, AppError> {
-    let month = previous_month(Utc::now().date_naive());
-    let url = top_url(&month, page);
-    fetch_list(&state.fetch, &url, page, true, |b| {
-        parse::parse_xvideos_list(b, &url, page)
-    })
-    .await
-}
-
-pub async fn fetch_category(
-    state: &AppState,
-    id: &str,
-    page: u32,
-) -> Result<SearchResponse, AppError> {
-    let url = category_url(id, page);
-    fetch_list(&state.fetch, &url, page, true, |b| {
-        parse::parse_xvideos_list(b, &url, page)
-    })
-    .await
-}
-
-pub async fn fetch_uploader(
-    state: &AppState,
-    id: &str,
-    page: u32,
-) -> Result<SearchResponse, AppError> {
-    let url = uploader_url(id, page);
-    fetch_list(&state.fetch, &url, page, true, |b| {
-        parse::parse_xvideos_uploader(b, &url)
-    })
-    .await
-}
-
-pub async fn fetch_categories(state: &AppState) -> Result<CategoriesResponse, AppError> {
-    let url = format!("{BASE_URL}/");
-    let cache_key = format!("v2:cats:{url}");
-    state
-        .fetch
-        .fetch_parsed(&cache_key, &url, |b| {
-            parse::parse_xvideos_categories(b, &url)
-        })
-        .await
+    fetch_site_list::<Site>(&state.fetch, &search_url(key, page), page, false).await
 }
 
 pub async fn fetch_related(state: &AppState, id: &str) -> Result<SearchResponse, AppError> {
@@ -146,7 +120,7 @@ pub async fn fetch_related(state: &AppState, id: &str) -> Result<SearchResponse,
 }
 
 pub async fn fetch_random(state: &AppState) -> Result<VideoResponse, AppError> {
-    let search_res = fetch_front(state, 1).await?;
+    let search_res = fetch_site_list::<Site>(&state.fetch, &Site::front_url(1), 1, true).await?;
     let random_item = crate::util::pick_random_item(&search_res.data)
         .ok_or_else(|| AppError::Scraper("No videos found on homepage".to_string()))?;
     fetch_get(state, &random_item.id).await
@@ -175,62 +149,6 @@ pub async fn search_handler(
     Ok(Json(fetch_search(&state, &query.key, page).await?))
 }
 
-pub async fn front_handler(
-    State(state): State<AppState>,
-    SafeQuery(query): SafeQuery<PageQuery>,
-) -> Result<Json<SearchResponse>, AppError> {
-    let page = parse_page(query.page.as_deref());
-    Ok(Json(fetch_front(&state, page).await?))
-}
-
-pub async fn newest_handler() -> Json<SearchResponse> {
-    Json(SearchResponse {
-        success: true,
-        data: Vec::new(),
-        source: format!("{BASE_URL}/new"),
-    })
-}
-
-pub async fn top_handler(
-    State(state): State<AppState>,
-    SafeQuery(query): SafeQuery<PageQuery>,
-) -> Result<Json<SearchResponse>, AppError> {
-    let page = parse_page(query.page.as_deref());
-    Ok(Json(fetch_top(&state, page).await?))
-}
-
-pub async fn categories_handler(
-    State(state): State<AppState>,
-) -> Result<Json<CategoriesResponse>, AppError> {
-    Ok(Json(fetch_categories(&state).await?))
-}
-
-pub async fn category_handler(
-    State(state): State<AppState>,
-    SafeQuery(query): SafeQuery<IdPageQuery>,
-) -> Result<Json<SearchResponse>, AppError> {
-    if !is_valid_id(&query.id) {
-        return Err(AppError::Validation(
-            "Invalid category ID format".to_string(),
-        ));
-    }
-    let page = parse_page(query.page.as_deref());
-    Ok(Json(fetch_category(&state, &query.id, page).await?))
-}
-
-pub async fn uploader_handler(
-    State(state): State<AppState>,
-    SafeQuery(query): SafeQuery<IdPageQuery>,
-) -> Result<Json<SearchResponse>, AppError> {
-    if !is_valid_path_id(&query.id, KINDS) {
-        return Err(AppError::Validation(
-            "Invalid uploader ID format".to_string(),
-        ));
-    }
-    let page = parse_page(query.page.as_deref());
-    Ok(Json(fetch_uploader(&state, &query.id, page).await?))
-}
-
 pub async fn related_handler(
     State(state): State<AppState>,
     SafeQuery(query): SafeQuery<IdQuery>,
@@ -253,40 +171,36 @@ pub fn routes() -> Router<AppState> {
         .route("/search", get(search_handler))
         .route("/related", get(related_handler))
         .route("/random", get(random_handler))
-        .route("/front", get(front_handler))
-        .route("/newest", get(newest_handler))
-        .route("/top", get(top_handler))
-        .route("/categories", get(categories_handler))
-        .route("/category", get(category_handler))
-        .route("/uploader", get(uploader_handler))
+        .merge(web_routes::<Site>())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::listing::is_valid_path_id;
 
     #[test]
     fn list_urls_page_from_zero_after_first() {
-        assert_eq!(front_url(1), "https://www.xvideos.com/");
-        assert_eq!(front_url(2), "https://www.xvideos.com/new/1");
+        assert_eq!(Site::front_url(1), "https://www.xvideos.com/");
+        assert_eq!(Site::front_url(2), "https://www.xvideos.com/new/1");
         assert_eq!(
-            top_url("2026-11", 1),
+            top_url_for("2026-11", 1),
             "https://www.xvideos.com/best/2026-11"
         );
         assert_eq!(
-            top_url("2026-11", 3),
+            top_url_for("2026-11", 3),
             "https://www.xvideos.com/best/2026-11/2"
         );
         assert_eq!(
-            category_url("Amateur-65", 1),
+            Site::category_url("Amateur-65", 1),
             "https://www.xvideos.com/c/Amateur-65"
         );
         assert_eq!(
-            category_url("Amateur-65", 2),
+            Site::category_url("Amateur-65", 2),
             "https://www.xvideos.com/c/Amateur-65/1"
         );
         assert_eq!(
-            uploader_url("channels/teamskeet", 1),
+            Site::uploader_url("channels/teamskeet", 1),
             "https://www.xvideos.com/channels/teamskeet/videos/new/0"
         );
         assert_eq!(search_url("a b", 1), "https://www.xvideos.com/?k=a+b");

@@ -56,7 +56,8 @@ check_site() {
   [ "$n" -ge 1 ] || { echo "category $cat_id is empty"; return 1; }
   lists="$lists category=$n"
 
-  call "$s/newest" --data-urlencode page=500 >/dev/null || { echo "newest page 500 failed"; return 1; }
+  out=$(call "$s/category" --data-urlencode "id=$cat_id" --data-urlencode page=9999) || { echo "category $cat_id page 9999 failed"; return 1; }
+  printf '%s' "$out" | jq -e '.data == []' >/dev/null || { echo "category $cat_id page 9999 is not empty"; return 1; }
 
   first_id=''
   for id in $cand_ids; do
