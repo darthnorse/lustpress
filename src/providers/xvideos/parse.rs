@@ -1,4 +1,4 @@
-use super::build_xvideos_url;
+use super::{BASE_URL, build_xvideos_url};
 use crate::error::AppError;
 use crate::model::{
     CategoriesResponse, Category, SearchItem, SearchResponse, StringOrNum, Uploader, VideoDetails,
@@ -96,7 +96,9 @@ struct XvideosAccountVideos {
 
 #[derive(Debug, Deserialize)]
 struct XvideosAccountVideo {
+    #[serde(default)]
     eid: String,
+    #[serde(default)]
     u: String,
     #[serde(default)]
     i: String,
@@ -209,23 +211,20 @@ fn extract_xvideos_get(
     head_doc: &Html,
     meta_doc: &Html,
     tabs_doc: &Html,
-) -> VideoResponse {
+) -> Option<VideoResponse> {
     let link = select_first(head_doc, &SEL_OG_URL)
         .and_then(|el| el.value().attr("content"))
-        .unwrap_or("None")
-        .to_string();
+        .and_then(absent)?;
 
     let mut parts = link.split('/');
     let id = match (parts.nth(3), parts.next()) {
-        (Some(p3), Some(p4)) => format!("{p3}/{p4}"),
-        _ => "None".to_string(),
+        (Some(p3), Some(p4)) if !p3.is_empty() && !p4.is_empty() => format!("{p3}/{p4}"),
+        _ => return None,
     };
 
     let title = select_first(head_doc, &SEL_OG_TITLE)
         .and_then(|el| el.value().attr("content"))
-        .unwrap_or("None")
-        .trim()
-        .to_string();
+        .and_then(absent)?;
 
     let image = select_first(head_doc, &SEL_OG_IMAGE)
         .and_then(|el| el.value().attr("content"))
@@ -287,7 +286,7 @@ fn extract_xvideos_get(
     .flatten()
     .collect();
 
-    VideoResponse {
+    Some(VideoResponse {
         success: true,
         data: VideoDetails {
             title,
@@ -306,7 +305,7 @@ fn extract_xvideos_get(
         },
         source: link,
         assets,
-    }
+    })
 }
 
 pub fn parse_xvideos_get(body: &[u8]) -> Result<VideoResponse, AppError> {
@@ -329,15 +328,14 @@ pub fn parse_xvideos_get(body: &[u8]) -> Result<VideoResponse, AppError> {
         drop(tabs_doc);
         drop(head_doc);
 
-        if res.data.id != "None" && res.data.title != "None" {
+        if let Some(res) = res {
             return Ok(res);
         }
     }
 
     let document = Html::parse_document(slice_before_footer(&html_str));
-    Ok(extract_xvideos_get(
-        &html_str, &document, &document, &document,
-    ))
+    extract_xvideos_get(&html_str, &document, &document, &document)
+        .ok_or_else(|| AppError::Scraper("No video found".to_string()))
 }
 
 struct Card<'a> {
@@ -362,9 +360,7 @@ impl Card<'_> {
             rating: self.rating,
             views: self.views,
             uploader: None,
-            video: self
-                .embed_id
-                .map(|e| format!("https://www.xvideos.com/embedframe/{e}")),
+            video: self.embed_id.map(|e| format!("{BASE_URL}/embedframe/{e}")),
         }
     }
 }
@@ -512,6 +508,9 @@ pub fn parse_xvideos_uploader(body: &[u8], url: &str) -> Result<SearchResponse, 
         .videos
         .into_iter()
         .filter_map(|video| {
+            if video.eid.is_empty() {
+                return None;
+            }
             let slug = video.u.rsplit('/').next().filter(|s| !s.is_empty())?;
             let id = format!("video.{}/{slug}", video.eid);
             let title = absent(&decode_entities(&video.tf)).or_else(|| absent(&video.t));
@@ -524,7 +523,7 @@ pub fn parse_xvideos_uploader(body: &[u8], url: &str) -> Result<SearchResponse, 
                 rating: absent(&video.r),
                 views: absent(&video.n),
                 uploader: None,
-                video: Some(format!("https://www.xvideos.com/embedframe/{}", video.eid)),
+                video: Some(format!("{BASE_URL}/embedframe/{}", video.eid)),
             })
         })
         .collect();
@@ -555,7 +554,7 @@ pub fn parse_xvideos_related(body: &[u8], url: &str) -> Result<SearchResponse, A
             let trimmed_id = rel.u.trim_matches('/').to_string();
 
             SearchItem {
-                link: format!("https://www.xvideos.com{}", rel.u),
+                link: build_xvideos_url(&trimmed_id),
                 id: trimmed_id,
                 title: absent(&rel.t),
                 image: absent(&rel.i),
@@ -563,9 +562,7 @@ pub fn parse_xvideos_related(body: &[u8], url: &str) -> Result<SearchResponse, A
                 rating: absent(&rel.r),
                 views: absent(&rel.n),
                 uploader: None,
-                video: rel
-                    .id
-                    .map(|id| format!("https://www.xvideos.com/embedframe/{id}")),
+                video: rel.id.map(|id| format!("{BASE_URL}/embedframe/{id}")),
             }
         })
         .collect();
@@ -580,7 +577,6 @@ pub fn parse_xvideos_related(body: &[u8], url: &str) -> Result<SearchResponse, A
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::xvideos::build_xvideos_url;
 
     #[test]
     fn test_xvideos_static_patterns_compile() {
@@ -809,6 +805,23 @@ data-videoid="92727247" id="pic_92727247"
     }
 
     #[test]
+    fn test_parse_xvideos_get_without_og_tags_is_an_error() {
+        let html = "<html><head><title>x</title></head><body><div id=\"v-views\"><strong class=\"mobile-hide\">1</strong></div></body></html>";
+        assert!(matches!(
+            parse_xvideos_get(html.as_bytes()),
+            Err(AppError::Scraper(_))
+        ));
+    }
+
+    #[test]
+    fn test_parse_xvideos_uploader_skips_malformed_entries() {
+        let json = br#"{"videos":[{"u":"/x"},{"eid":"","u":"/prof-video-click/upload/a/e/slug"},{"eid":"abc","u":"/prof-video-click/upload/a/abc/slug","tf":"T","i":"https://i"}]}"#;
+        let res = parse_xvideos_uploader(json, "u").expect("valid entries survive");
+        assert_eq!(res.data.len(), 1);
+        assert_eq!(res.data[0].id, "video.abc/slug");
+    }
+
+    #[test]
     fn test_parse_xvideos_get_without_account_or_votes() {
         let bare = XVIDEOS_GET_HTML
             .replace("main-uploader", "removed")
@@ -960,6 +973,7 @@ data-videoid="92727247" id="pic_92727247"
             rel.data[0].id,
             "video.olmkufm929a/monika_yandere_domination_anime_hentai_animation_doki_doki_literature_club_parody"
         );
+        assert_eq!(rel.data[0].link, build_xvideos_url(&rel.data[0].id));
         assert_eq!(rel.data[0].views.as_deref(), Some("120k"));
         assert_eq!(rel.data[0].rating.as_deref(), Some("91%"));
     }

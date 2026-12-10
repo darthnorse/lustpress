@@ -2,6 +2,7 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 
 use crate::error::AppError;
+use crate::fetch::FetchService;
 use crate::model::SearchResponse;
 use crate::util::is_valid_id;
 
@@ -41,6 +42,21 @@ pub fn finish_list(
         }
         other => other,
     }
+}
+
+pub async fn fetch_list<F>(
+    fetch: &FetchService,
+    url: &str,
+    page: u32,
+    empty_first_page_is_error: bool,
+    parse: F,
+) -> Result<SearchResponse, AppError>
+where
+    F: FnOnce(&[u8]) -> Result<SearchResponse, AppError>,
+{
+    let cache_key = format!("v2:list:{url}");
+    let result = fetch.fetch_parsed(&cache_key, url, parse).await;
+    finish_list(page, empty_first_page_is_error, result, url)
 }
 
 pub fn is_valid_path_id(id: &str, kinds: &[&str]) -> bool {
@@ -131,6 +147,63 @@ mod tests {
         assert!(!is_valid_path_id("model/x?y=1", &kinds));
         assert!(!is_valid_path_id("model", &kinds));
         assert!(!is_valid_path_id("model/", &kinds));
+    }
+
+    #[tokio::test]
+    async fn fetch_list_caches_parsed_list_and_ends_quietly_past_the_last_page() {
+        use crate::cache::CacheService;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0_u8; 512];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(buf.get(..n).unwrap_or_default());
+                let response: &[u8] = if request.contains("/gone") {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                };
+                let _ = stream.write_all(response).await;
+            }
+        });
+
+        let cache = CacheService::new(64 * 1024, 1, None, false).unwrap();
+        let fetch = FetchService::new(reqwest::Client::new(), None, cache, "ua".to_string());
+        let parses = Arc::new(AtomicUsize::new(0));
+        let parse = |body: &[u8]| {
+            parses.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(body, b"ok");
+            Ok(empty())
+        };
+
+        let url = format!("http://{addr}/list");
+        let first = fetch_list(&fetch, &url, 2, true, parse).await.unwrap();
+        assert!(first.data.is_empty());
+        let again = fetch_list(&fetch, &url, 2, true, parse).await.unwrap();
+        assert!(again.data.is_empty());
+        assert_eq!(parses.load(Ordering::Relaxed), 1);
+        assert!(
+            fetch
+                .cached::<SearchResponse>(&format!("v2:list:{url}"))
+                .await
+                .is_some()
+        );
+        assert!(matches!(
+            fetch_list(&fetch, &url, 1, true, parse).await,
+            Err(AppError::Scraper(_))
+        ));
+
+        let gone = format!("http://{addr}/gone");
+        let past_end = fetch_list(&fetch, &gone, 3, true, parse).await.unwrap();
+        assert!(past_end.data.is_empty());
+        assert_eq!(past_end.source, gone);
+        assert!(fetch_list(&fetch, &gone, 1, true, parse).await.is_err());
     }
 
     #[test]

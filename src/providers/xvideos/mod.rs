@@ -2,16 +2,14 @@ pub mod parse;
 
 use crate::error::{AppError, SafeQuery};
 use crate::model::{CategoriesResponse, SearchResponse, VideoResponse};
-use crate::providers::listing::{
-    IdPageQuery, PageQuery, finish_list, is_valid_path_id, parse_page,
-};
+use crate::providers::listing::{IdPageQuery, PageQuery, fetch_list, is_valid_path_id, parse_page};
 use crate::state::AppState;
 use crate::util::{encode_query, is_valid_id};
 use axum::{Json, Router, extract::State, routing::get};
 use chrono::{Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 
-const BASE_URL: &str = "https://www.xvideos.com";
+pub(super) const BASE_URL: &str = "https://www.xvideos.com";
 const KINDS: &[&str] = &[parse::ACCOUNT_KIND];
 
 #[derive(Debug, Deserialize)]
@@ -79,20 +77,6 @@ fn previous_month(today: NaiveDate) -> String {
     }
 }
 
-async fn fetch_list(
-    state: &AppState,
-    url: &str,
-    page: u32,
-    empty_first_page_is_error: bool,
-) -> Result<SearchResponse, AppError> {
-    let cache_key = format!("v2:list:{url}");
-    let result = state
-        .fetch
-        .fetch_parsed(&cache_key, url, |b| parse::parse_xvideos_list(b, url, page))
-        .await;
-    finish_list(page, empty_first_page_is_error, result, url)
-}
-
 pub async fn fetch_get(state: &AppState, id: &str) -> Result<VideoResponse, AppError> {
     let url = build_xvideos_url(id);
     let cache_key = format!("v2:video:{url}");
@@ -107,16 +91,28 @@ pub async fn fetch_search(
     key: &str,
     page: u32,
 ) -> Result<SearchResponse, AppError> {
-    fetch_list(state, &search_url(key, page), page, false).await
+    let url = search_url(key, page);
+    fetch_list(&state.fetch, &url, page, false, |b| {
+        parse::parse_xvideos_list(b, &url, page)
+    })
+    .await
 }
 
 pub async fn fetch_front(state: &AppState, page: u32) -> Result<SearchResponse, AppError> {
-    fetch_list(state, &front_url(page), page, true).await
+    let url = front_url(page);
+    fetch_list(&state.fetch, &url, page, true, |b| {
+        parse::parse_xvideos_list(b, &url, page)
+    })
+    .await
 }
 
 pub async fn fetch_top(state: &AppState, page: u32) -> Result<SearchResponse, AppError> {
     let month = previous_month(Utc::now().date_naive());
-    fetch_list(state, &top_url(&month, page), page, true).await
+    let url = top_url(&month, page);
+    fetch_list(&state.fetch, &url, page, true, |b| {
+        parse::parse_xvideos_list(b, &url, page)
+    })
+    .await
 }
 
 pub async fn fetch_category(
@@ -124,7 +120,11 @@ pub async fn fetch_category(
     id: &str,
     page: u32,
 ) -> Result<SearchResponse, AppError> {
-    fetch_list(state, &category_url(id, page), page, true).await
+    let url = category_url(id, page);
+    fetch_list(&state.fetch, &url, page, true, |b| {
+        parse::parse_xvideos_list(b, &url, page)
+    })
+    .await
 }
 
 pub async fn fetch_uploader(
@@ -133,12 +133,10 @@ pub async fn fetch_uploader(
     page: u32,
 ) -> Result<SearchResponse, AppError> {
     let url = uploader_url(id, page);
-    let cache_key = format!("v2:list:{url}");
-    let result = state
-        .fetch
-        .fetch_parsed(&cache_key, &url, |b| parse::parse_xvideos_uploader(b, &url))
-        .await;
-    finish_list(page, true, result, &url)
+    fetch_list(&state.fetch, &url, page, true, |b| {
+        parse::parse_xvideos_uploader(b, &url)
+    })
+    .await
 }
 
 pub async fn fetch_categories(state: &AppState) -> Result<CategoriesResponse, AppError> {
