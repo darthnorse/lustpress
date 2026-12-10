@@ -44,6 +44,8 @@ static RE_THUMB_169: LazyLock<Option<Regex>> =
     LazyLock::new(|| static_regex(r#"html5player\.setThumbUrl169\((?:'|")?(.*?)(?:'|")?\)"#));
 static RE_VIDEO_URL: LazyLock<Option<Regex>> =
     LazyLock::new(|| static_regex(r#"html5player\.setVideoUrlHigh\((?:'|")?(.*?)(?:'|")?\)"#));
+static RE_VIDEO_HLS: LazyLock<Option<Regex>> =
+    LazyLock::new(|| static_regex(r#"html5player\.setVideoHLS\((?:'|")?(.*?)(?:'|")?\)"#));
 static RE_VIDEO_RELATED: LazyLock<Option<Regex>> =
     LazyLock::new(|| static_regex(r#"(?s)var video_related\s*=\s*(\[.*?\]);"#));
 static RE_IFRAME_SRC: LazyLock<Option<Regex>> = LazyLock::new(|| static_regex(r#"src="([^"]+)""#));
@@ -168,6 +170,10 @@ fn extract_xnxx_get(html_str: &str, head_doc: &Html, details_doc: &Html) -> Vide
         .map(|s| s.trim_matches('\'').trim_matches('"').to_string())
         .unwrap_or_else(|| "None".to_string());
 
+    let hls_url = capture_group(&RE_VIDEO_HLS, html_str, 1)
+        .map(|s| s.trim_matches('\'').trim_matches('"').to_string())
+        .unwrap_or_else(|| "None".to_string());
+
     let embed = select_first(details_doc, &SEL_EMBED_INPUT)
         .and_then(|el| el.value().attr("value"))
         .and_then(|val| capture_group(&RE_IFRAME_SRC, val, 1))
@@ -184,7 +190,7 @@ fn extract_xnxx_get(html_str: &str, head_doc: &Html, details_doc: &Html) -> Vide
         .filter(|s| !s.is_empty())
         .collect();
 
-    let assets: Vec<String> = vec![embed, thumbnail, bigimg, video_url]
+    let assets: Vec<String> = vec![embed, thumbnail, bigimg, video_url, hls_url]
         .into_iter()
         .filter(|s| s != "None" && !s.is_empty())
         .collect();
@@ -385,6 +391,7 @@ mod tests {
         assert!(RE_THUMB_SLIDE.is_some());
         assert!(RE_THUMB_169.is_some());
         assert!(RE_VIDEO_URL.is_some());
+        assert!(RE_VIDEO_HLS.is_some());
         assert!(RE_VIDEO_RELATED.is_some());
         assert!(RE_IFRAME_SRC.is_some());
     }
@@ -410,6 +417,7 @@ mod tests {
     <a class="is-pornstar" href="/pornstar/makima">Makima</a>
     <script>
         html5player.setVideoUrlHigh('https://mp4-cdn77.xnxx-cdn.com/3f12ce2c-a241-49bc-ab21-d3be18fda471/0/video_360p.mp4?secure=D54KC-WSpIzS-nDLbWC0iA==,1796514119');
+        html5player.setVideoHLS('https://hls-cdn77.xnxx-cdn.com/3f12ce2c-a241-49bc-ab21-d3be18fda471/0/hls.m3u8?secure=abc==,1796514126');
         html5player.setThumbUrl169('https://thumb-cdn77.xnxx-cdn.com/3f12ce2c-a241-49bc-ab21-d3be18fda471/0/xn_1_p.jpg');
         html5player.setThumbSlideBig('https://thumb-cdn77.xnxx-cdn.com/3f12ce2c-a241-49bc-ab21-d3be18fda471/0/mozaique_full.jpg');
         var video_related=[{"id":74719135,"u":"\/video-18hhnjc0\/running_away","i":"https:\/\/thumb-cdn77.xnxx-cdn.com\/0f5e6f03-e220-4391-bb43-b0df7f25d135\/0\/xn_9_t.jpg","t":"Running away","d":"4min","r":"100%","n":"50.6k"}];
@@ -458,6 +466,10 @@ mod tests {
         assert_eq!(res.data.tags, vec!["sex", "hentai"]);
         assert_eq!(res.data.models, vec!["Makima"]);
         assert_eq!(res.assets[0], "https://www.xnxx.com/embedframe/ueitkthc9d5");
+        assert_eq!(
+            res.assets.last().map(String::as_str),
+            Some("https://hls-cdn77.xnxx-cdn.com/3f12ce2c-a241-49bc-ab21-d3be18fda471/0/hls.m3u8?secure=abc==,1796514126")
+        );
     }
 
     #[test]

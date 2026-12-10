@@ -48,6 +48,8 @@ static RE_THUMB_169: LazyLock<Option<Regex>> =
     LazyLock::new(|| static_regex(r#"html5player\.setThumbUrl169\((?:'|")?(.*?)(?:'|")?\)"#));
 static RE_VIDEO_URL: LazyLock<Option<Regex>> =
     LazyLock::new(|| static_regex(r#"html5player\.setVideoUrlHigh\((?:'|")?(.*?)(?:'|")?\)"#));
+static RE_VIDEO_HLS: LazyLock<Option<Regex>> =
+    LazyLock::new(|| static_regex(r#"html5player\.setVideoHLS\((?:'|")?(.*?)(?:'|")?\)"#));
 static RE_VIDEO_RELATED: LazyLock<Option<Regex>> =
     LazyLock::new(|| static_regex(r#"(?s)var video_related\s*=\s*(\[.*?\]);"#));
 static RE_IFRAME_SRC: LazyLock<Option<Regex>> = LazyLock::new(|| static_regex(r#"src="([^"]+)""#));
@@ -182,6 +184,10 @@ fn extract_xvideos_get(
         .map(|s| s.trim_matches('\'').trim_matches('"').to_string())
         .unwrap_or_else(|| "None".to_string());
 
+    let hls_url = capture_group(&RE_VIDEO_HLS, html_str, 1)
+        .map(|s| s.trim_matches('\'').trim_matches('"').to_string())
+        .unwrap_or_else(|| "None".to_string());
+
     let embed = select_first(tabs_doc, &SEL_EMBED_INPUT)
         .and_then(|el| el.value().attr("value"))
         .and_then(|val| capture_group(&RE_IFRAME_SRC, val, 1))
@@ -212,7 +218,7 @@ fn extract_xvideos_get(
             .collect();
     }
 
-    let assets: Vec<String> = vec![embed, thumbnail, bigimg, video_url]
+    let assets: Vec<String> = vec![embed, thumbnail, bigimg, video_url, hls_url]
         .into_iter()
         .filter(|s| s != "None" && !s.is_empty())
         .collect();
@@ -424,6 +430,7 @@ mod tests {
         assert!(RE_THUMB_SLIDE.is_some());
         assert!(RE_THUMB_169.is_some());
         assert!(RE_VIDEO_URL.is_some());
+        assert!(RE_VIDEO_HLS.is_some());
         assert!(RE_VIDEO_RELATED.is_some());
         assert!(RE_IFRAME_SRC.is_some());
     }
@@ -450,6 +457,7 @@ mod tests {
     <li class="model"><a href="/models/chizuru-hentai">Chizuru</a></li>
     <script>
         html5player.setVideoUrlHigh('https://mp4-gcore.xvideos-cdn.com/99a9dc16-3e19-4c51-b5c4-2509755606aa/6/mp4_sd.mp4?secure=6WbQKkPX7uzqatWeH2T43w==,1796514126');
+        html5player.setVideoHLS('https://hls-cdn77.xvideos-cdn.com/99a9dc16-3e19-4c51-b5c4-2509755606aa/6/hls.m3u8?secure=abc==,1796514126');
         html5player.setThumbUrl169('https://thumb-cdn77.xvideos-cdn.com/99a9dc16-3e19-4c51-b5c4-2509755606aa/6/xv_19_p.avif');
         html5player.setThumbSlideBig('https://thumb-cdn77.xvideos-cdn.com/99a9dc16-3e19-4c51-b5c4-2509755606aa/6/mozaique_full.jpg');
         var video_related=[{"id":92746999,"u":"\/video.olmkufm929a\/monika_yandere_domination_anime_hentai_animation_doki_doki_literature_club_parody","i":"https:\/\/thumb-cdn77.xvideos-cdn.com\/06f9fb98-fdc6-43b1-9398-092554b3e4ff\/6\/xv_19_t.jpg","t":"Monika yandere domination","d":"5min","r":"91%","n":"120k"}];
@@ -502,6 +510,10 @@ mod tests {
         assert_eq!(
             res.assets[0],
             "https://www.xvideos.com/embedframe/olpkhivb703"
+        );
+        assert_eq!(
+            res.assets.last().map(String::as_str),
+            Some("https://hls-cdn77.xvideos-cdn.com/99a9dc16-3e19-4c51-b5c4-2509755606aa/6/hls.m3u8?secure=abc==,1796514126")
         );
     }
 
