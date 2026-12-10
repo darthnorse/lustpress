@@ -30,6 +30,10 @@ pub fn create_router(state: AppState) -> Router {
     }
 
     router
+        .layer(axum::middleware::from_fn_with_state(
+            state.activity.clone(),
+            crate::activity::record,
+        ))
         .layer(axum::middleware::from_fn(
             crate::metrics::telemetry_middleware,
         ))

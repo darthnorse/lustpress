@@ -28,7 +28,7 @@ pub fn build_pornhub_url(id: &str) -> String {
     format!("{BASE_URL}/view_video.php?viewkey={id}")
 }
 
-fn search_url(key: &str, page: u32) -> String {
+pub(crate) fn search_url(key: &str, page: u32) -> String {
     with_page(
         format!("{BASE_URL}/video/search?search={}", encode_query(key)),
         page,

@@ -38,7 +38,7 @@ fn top_url_for(month: &str, page: u32) -> String {
     paged(format!("{BASE_URL}/best/{month}"), page)
 }
 
-fn search_url(key: &str, page: u32) -> String {
+pub(crate) fn search_url(key: &str, page: u32) -> String {
     let encoded_key = encode_query(key);
     if page <= 1 {
         format!("{BASE_URL}/?k={encoded_key}")

@@ -20,9 +20,18 @@ pub struct SearchQuery {
     pub page: Option<String>,
 }
 
-fn build_eporner_api_get_url(id: &str) -> String {
+pub(crate) fn build_eporner_api_get_url(id: &str) -> String {
     let clean_id = parse::clean_eporner_id(id);
     format!("https://www.eporner.com/api/v2/video/id/?id={clean_id}&format=json")
+}
+
+pub(crate) fn search_url(key: &str, page: u32) -> String {
+    let encoded_key = encode_query(key);
+    if page <= 1 {
+        format!("https://www.eporner.com/search/{encoded_key}/")
+    } else {
+        format!("https://www.eporner.com/search/{encoded_key}/{page}/")
+    }
 }
 
 pub async fn fetch_get(state: &AppState, id: &str) -> Result<VideoResponse, AppError> {
@@ -43,11 +52,7 @@ pub async fn fetch_search(
     let api_url = format!(
         "https://www.eporner.com/api/v2/video/search/?query={encoded_key}&page={page}&per_page=30&format=json"
     );
-    let web_url = if page <= 1 {
-        format!("https://www.eporner.com/search/{encoded_key}/")
-    } else {
-        format!("https://www.eporner.com/search/{encoded_key}/{page}/")
-    };
+    let web_url = search_url(key, page);
     let cache_key = format!("v2:list:{web_url}");
     state
         .fetch

@@ -518,6 +518,27 @@ https://sinkaroid.github.io/lustpress/#api-txxx
     - http://localhost:3000/txxx/related?id=7794034
     - http://localhost:3000/txxx/random
 
+## Web routes (fork)
+
+PornHub, Xnxx, RedTube, Xvideos and YouPorn also serve the site's own listings, each taking `?page`:
+
+- `/<site>/front`, `/<site>/newest`, `/<site>/top`
+- `/<site>/categories`, then `/<site>/category?id=<category id>`
+- `/<site>/uploader?id=<uploader id>` : all videos of an uploader, the id as `get` reports it
+
+### Activity log
+
+Set `ACTIVITY_LOG` to a file path to append one JSON object per line for every first-page search, category or uploader listing, and every play. Unset, nothing is written.
+
+```json
+{"ts":"2026-12-10T21:30:00Z","client":"192.168.1.93","site":"pornhub","kind":"search","value":"milf","url":"https://www.pornhub.com/video/search?search=milf"}
+{"ts":"2026-12-10T21:31:12Z","client":"192.168.1.93","site":"pornhub","kind":"play","value":"Some title","id":"6484dd996d97a","title":"Some title","url":"https://www.pornhub.com/view_video.php?viewkey=6484dd996d97a"}
+```
+
+- `kind`: `search` (`/search?key=`), `tag` / `performer` (`/search?key=&via=tag` or `via=performer`), `category` and `uploader` (value and `id` = the id), `play` (`/get?id=&play=1`; a plain `get` is not logged)
+- `client` is the TCP peer address; `url` is the site page fetched (or that would be fetched); `"ok":false` marks a request that failed
+- Pages after the first are not logged; cached answers are. `via` and `play` change nothing else about the request.
+
 ## Status response
 
 `"success": true,` or `"success": false,`

@@ -1,5 +1,6 @@
 use std::env;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -20,6 +21,7 @@ pub struct Config {
     pub malloc_trim: bool,
     pub cache_compress: bool,
     pub proxy_url: Option<String>,
+    pub activity_log: Option<PathBuf>,
 }
 
 pub fn parse_bool_env(val: &str) -> bool {
@@ -158,6 +160,12 @@ impl Config {
             _ => None,
         };
 
+        let activity_log = env::var("ACTIVITY_LOG")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
         Ok(Self {
             port,
             lustpress_graphql,
@@ -176,6 +184,7 @@ impl Config {
             malloc_trim,
             cache_compress,
             proxy_url,
+            activity_log,
         })
     }
 
@@ -199,6 +208,7 @@ mod tests {
                 ("MALLOC_TRIM", None::<&str>),
                 ("CACHE_COMPRESS", None::<&str>),
                 ("PROXY_URL", None::<&str>),
+                ("ACTIVITY_LOG", None::<&str>),
             ],
             || {
                 let config = Config::from_env().unwrap();
@@ -208,6 +218,7 @@ mod tests {
                 assert!(!config.malloc_trim);
                 assert!(!config.cache_compress);
                 assert!(config.proxy_url.is_none());
+                assert!(config.activity_log.is_none());
                 assert_eq!(config.expire_cache_hours, 1);
                 assert_eq!(config.cache_max_capacity, 1000);
                 assert_eq!(config.cache_max_bytes, 16 * 1024 * 1024);
@@ -244,6 +255,20 @@ mod tests {
         assert!(parse_bool_env("1"));
         assert!(!parse_bool_env("false"));
         assert!(!parse_bool_env("0"));
+    }
+
+    #[test]
+    fn activity_log_path_from_env() {
+        temp_env::with_var("ACTIVITY_LOG", Some(" /logs/activity.jsonl "), || {
+            let config = Config::from_env().unwrap();
+            assert_eq!(
+                config.activity_log,
+                Some(PathBuf::from("/logs/activity.jsonl"))
+            );
+        });
+        temp_env::with_var("ACTIVITY_LOG", Some("  "), || {
+            assert!(Config::from_env().unwrap().activity_log.is_none());
+        });
     }
 
     #[test]

@@ -15,6 +15,7 @@ use lustpress::config::Config;
 use lustpress::routes::create_router;
 use lustpress::state::AppState;
 use std::error::Error;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 use tracing::info;
@@ -122,10 +123,13 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
     info!("Lustpress is running at http://{addr}");
 
     // 7. Graceful shutdown
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn Error>)?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .map_err(|e| Box::new(e) as Box<dyn Error>)?;
 
     info!("Server shutdown completed gracefully.");
     Ok(())

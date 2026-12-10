@@ -18,7 +18,7 @@ pub struct SearchQuery {
     pub page: Option<String>,
 }
 
-fn get_api_url(video_id: &str) -> Result<String, AppError> {
+pub(crate) fn get_api_url(video_id: &str) -> Result<String, AppError> {
     let id: u64 = video_id
         .trim()
         .parse()
@@ -46,6 +46,13 @@ fn get_related_api_url(video_id: &str, page: u32, count: u32) -> Result<String, 
     ))
 }
 
+pub(crate) fn search_api_url(key: &str, page: u32) -> String {
+    let encoded_key = encode_query(key);
+    format!(
+        "https://txxx.com/api/videos2.php?params=259200/str/relevance/60/search..{page}.all..&s={encoded_key}"
+    )
+}
+
 pub async fn fetch_get(
     state: &AppState,
     id: &str,
@@ -63,10 +70,7 @@ pub async fn fetch_search(
     key: &str,
     page: u32,
 ) -> Result<parse::TxxxSearchResponse, AppError> {
-    let encoded_key = encode_query(key);
-    let api_url = format!(
-        "https://txxx.com/api/videos2.php?params=259200/str/relevance/60/search..{page}.all..&s={encoded_key}"
-    );
+    let api_url = search_api_url(key, page);
     let cache_key = format!("v2:txxx_search:{api_url}");
     state
         .fetch

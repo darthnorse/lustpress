@@ -27,6 +27,15 @@ pub fn build_xhamster_url(id: &str) -> String {
     }
 }
 
+pub(crate) fn search_url(key: &str, page: u32) -> String {
+    let encoded_key = encode_query(key);
+    if page <= 1 {
+        format!("https://xhamster.com/search/{encoded_key}")
+    } else {
+        format!("https://xhamster.com/search/{encoded_key}?page={page}")
+    }
+}
+
 pub async fn fetch_get(state: &AppState, id: &str) -> Result<VideoResponse, AppError> {
     let url = build_xhamster_url(id);
     let cache_key = format!("v2:video:{url}");
@@ -41,12 +50,7 @@ pub async fn fetch_search(
     key: &str,
     page: u32,
 ) -> Result<SearchResponse, AppError> {
-    let encoded_key = encode_query(key);
-    let url = if page <= 1 {
-        format!("https://xhamster.com/search/{encoded_key}")
-    } else {
-        format!("https://xhamster.com/search/{encoded_key}?page={page}")
-    };
+    let url = search_url(key, page);
     let cache_key = format!("v2:list:{url}");
     state
         .fetch

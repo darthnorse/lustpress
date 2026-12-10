@@ -1,3 +1,4 @@
+use crate::activity::ActivityLog;
 use crate::cache::CacheService;
 use crate::config::Config;
 use crate::fetch::FetchService;
@@ -21,6 +22,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub cache: Arc<CacheService>,
     pub fetch: Arc<FetchService>,
+    pub activity: ActivityLog,
     geo_cache: Arc<RwLock<Option<(String, Instant, Duration)>>>,
 }
 
@@ -83,7 +85,14 @@ impl AppState {
             config.user_agent.clone(),
         );
 
+        let activity = config
+            .activity_log
+            .as_deref()
+            .map(ActivityLog::open)
+            .unwrap_or_default();
+
         Ok(Self {
+            activity,
             config: Arc::new(config),
             cache: Arc::new(cache),
             fetch: Arc::new(fetch),
