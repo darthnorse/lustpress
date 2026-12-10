@@ -61,6 +61,23 @@ pub fn finish_list(
     }
 }
 
+/// For sites that answer a search without results with a 404 on the first page too.
+pub fn empty_on_not_found(
+    result: Result<SearchResponse, AppError>,
+    source: &str,
+) -> Result<SearchResponse, AppError> {
+    match result {
+        Err(AppError::Upstream { status, .. }) if status == StatusCode::NOT_FOUND => {
+            Ok(SearchResponse {
+                success: true,
+                data: Vec::new(),
+                source: source.to_string(),
+            })
+        }
+        other => other,
+    }
+}
+
 pub async fn fetch_list<F>(
     fetch: &FetchService,
     url: &str,
@@ -172,6 +189,17 @@ mod tests {
                 .data
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn empty_on_not_found_maps_only_404() {
+        let res = empty_on_not_found(Err(upstream(404)), "s").unwrap();
+        assert!(res.data.is_empty());
+        assert_eq!(res.source, "s");
+        assert!(matches!(
+            empty_on_not_found(Err(upstream(403)), "s"),
+            Err(AppError::Upstream { .. })
+        ));
     }
 
     #[test]

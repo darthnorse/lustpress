@@ -237,6 +237,13 @@ pub(crate) fn iso_date(raw: &str) -> &str {
     }
 }
 
+/// `YYYY-MM-DD` for an English long date such as "March 21, 2018".
+pub(crate) fn long_date(raw: &str) -> Option<String> {
+    chrono::NaiveDate::parse_from_str(raw.trim(), "%B %d, %Y")
+        .ok()
+        .map(|d| d.format("%Y-%m-%d").to_string())
+}
+
 pub(crate) fn text_of(el: scraper::ElementRef<'_>) -> Option<String> {
     absent(&el.text().collect::<String>())
 }
@@ -276,6 +283,13 @@ pub fn absent(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_long_date() {
+        assert_eq!(long_date("March 21, 2018").as_deref(), Some("2018-03-21"));
+        assert_eq!(long_date(" June 2, 2025 ").as_deref(), Some("2025-06-02"));
+        assert_eq!(long_date("3 weeks ago"), None);
+    }
 
     #[test]
     fn test_absent() {

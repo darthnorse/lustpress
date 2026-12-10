@@ -2,10 +2,11 @@ pub mod parse;
 
 use crate::error::{AppError, SafeQuery};
 use crate::model::{CategoriesResponse, SearchResponse, VideoResponse};
-use crate::providers::listing::{IdPageQuery, PageQuery, fetch_list, is_valid_path_id, parse_page};
+use crate::providers::listing::{
+    IdPageQuery, PageQuery, empty_on_not_found, fetch_list, is_valid_path_id, parse_page,
+};
 use crate::state::AppState;
 use crate::util::{encode_query, is_valid_id};
-use axum::http::StatusCode;
 use axum::{Json, Router, extract::State, routing::get};
 use serde::Deserialize;
 
@@ -108,16 +109,7 @@ pub async fn fetch_search(
     page: u32,
 ) -> Result<SearchResponse, AppError> {
     let url = search_url(key, page);
-    match fetch_html_list(state, &url, page, false).await {
-        Err(AppError::Upstream { status, .. }) if status == StatusCode::NOT_FOUND => {
-            Ok(SearchResponse {
-                success: true,
-                data: Vec::new(),
-                source: url,
-            })
-        }
-        other => other,
-    }
+    empty_on_not_found(fetch_html_list(state, &url, page, false).await, &url)
 }
 
 pub async fn fetch_front(state: &AppState, page: u32) -> Result<SearchResponse, AppError> {
