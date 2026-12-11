@@ -588,7 +588,6 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_list_caches_only_pages_with_videos_and_ends_quietly_past_the_last_page() {
-        use crate::cache::CacheService;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -615,8 +614,7 @@ mod tests {
             }
         });
 
-        let cache = CacheService::new(64 * 1024, 1, None, false).unwrap();
-        let fetch = FetchService::new(reqwest::Client::new(), None, cache, "ua".to_string());
+        let fetch = crate::fetch::test_support::plain_fetch();
         let parse = |body: &[u8]| {
             let mut res = empty();
             if body == b"full" {

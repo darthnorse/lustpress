@@ -9,7 +9,6 @@ use axum::response::Response;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -23,12 +22,13 @@ const MAX_FIELD_CHARS: usize = 512;
 #[derive(Clone, Default)]
 pub struct ActivityLog {
     tx: Option<mpsc::Sender<String>>,
-    writer: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl ActivityLog {
-    /// A file that cannot be opened disables the log instead of failing startup.
-    pub fn open(path: &Path) -> Self {
+    /// A file that cannot be opened disables the log instead of failing startup. The
+    /// returned writer task ends once every clone of the log is dropped and the queued
+    /// lines are written: await it after the server stops so shutdown doesn't lose them.
+    pub fn open(path: &Path) -> (Self, Option<JoinHandle<()>>) {
         let mut options = std::fs::OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
@@ -37,7 +37,7 @@ impl ActivityLog {
             Ok(file) => tokio::fs::File::from_std(file),
             Err(err) => {
                 tracing::warn!(path = %path.display(), "Activity log disabled: {err}");
-                return Self::default();
+                return (Self::default(), None);
             }
         };
         let (tx, mut rx) = mpsc::channel::<String>(QUEUE_LINES);
@@ -49,16 +49,7 @@ impl ActivityLog {
                 }
             }
         });
-        Self {
-            tx: Some(tx),
-            writer: Arc::new(Mutex::new(Some(writer))),
-        }
-    }
-
-    /// The writer task, which ends once every clone of the log is dropped and the queued
-    /// lines are written. Await it after the server stops so shutdown doesn't lose them.
-    pub fn take_writer(&self) -> Option<JoinHandle<()>> {
-        self.writer.lock().ok()?.take()
+        (Self { tx: Some(tx) }, Some(writer))
     }
 
     fn enabled(&self) -> bool {
@@ -136,9 +127,8 @@ struct Params {
 fn classify(uri: &Uri) -> Option<Activity> {
     let (site, route) = uri.path().strip_prefix('/')?.split_once('/')?;
     let Query(params) = Query::<Params>::try_from_uri(uri).unwrap_or_default();
-    let first_page = parse_page(params.page.as_deref()) == 1;
     let (kind, value) = match route {
-        "search" if first_page => {
+        "search" => {
             let kind = match params.via.as_deref() {
                 Some("tag") => Kind::Tag,
                 Some("performer") => Kind::Performer,
@@ -146,12 +136,12 @@ fn classify(uri: &Uri) -> Option<Activity> {
             };
             (kind, params.key?)
         }
-        "category" if first_page => (Kind::Category, params.id?),
-        "uploader" if first_page => (Kind::Uploader, params.id?),
+        "category" => (Kind::Category, params.id?),
+        "uploader" => (Kind::Uploader, params.id?),
         "get" if params.play.as_deref().is_some_and(parse_bool_env) => (Kind::Play, params.id?),
         _ => return None,
     };
-    if value.is_empty() {
+    if value.is_empty() || (kind != Kind::Play && parse_page(params.page.as_deref()) != 1) {
         return None;
     }
     let url = site_url(site, kind, &value)?;
@@ -402,7 +392,7 @@ mod tests {
         let mut config = Config::from_env().unwrap();
         config.redis_url = None;
         config.activity_log = path;
-        AppState::new(config).await.unwrap()
+        AppState::new(config).await.unwrap().0
     }
 
     async fn call(router: &axum::Router, uri: &str) -> (StatusCode, Vec<u8>) {
@@ -581,7 +571,7 @@ mod tests {
     async fn the_log_file_is_private_to_its_owner() {
         use std::os::unix::fs::PermissionsExt;
         let path = temp_log();
-        let log = ActivityLog::open(&path);
+        let (log, _) = ActivityLog::open(&path);
         assert!(log.enabled());
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         std::fs::remove_file(&path).ok();
@@ -603,7 +593,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unopenable_log_disables_logging() {
-        let log = ActivityLog::open(Path::new("/nonexistent-dir/activity.jsonl"));
+        let (log, _) = ActivityLog::open(Path::new("/nonexistent-dir/activity.jsonl"));
         assert!(!log.enabled());
     }
 }

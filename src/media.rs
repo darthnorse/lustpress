@@ -85,9 +85,9 @@ pub fn remote_hls(body: &[u8]) -> Vec<String> {
 
 /// Fetches and parses a video page, then appends the HLS playlists its remote media
 /// endpoint returns. The page alone only holds a short-lived endpoint URL, so the
-/// resolved response is what gets cached. One whose endpoint failed transiently or
-/// answered without playlists is returned uncached, so the next request can still find
-/// the stream; an endpoint client error is deterministic and is cached as is.
+/// resolved response is what gets cached. One whose endpoint failed or answered without
+/// playlists is returned uncached: even a 403 or 404 may only mean that endpoint URL
+/// expired, and the next page fetch brings a fresh one.
 pub async fn fetch_get_with_remote_hls(
     fetch: &FetchService,
     cache_key: &str,
@@ -101,17 +101,14 @@ pub async fn fetch_get_with_remote_hls(
     let body = fetch.fetch_raw_uncached(url).await?;
     let mut res = parse(&body)?;
     if let Some(endpoint) = remote_hls_endpoint(&body, origin) {
-        match fetch.fetch_raw_uncached(&endpoint).await {
-            Ok(media) => {
-                let playlists = remote_hls(&media);
-                if playlists.is_empty() {
-                    return Ok(res);
-                }
-                res.assets.extend(playlists);
-            }
-            Err(AppError::Upstream { status, .. }) if status.is_client_error() => {}
-            Err(_) => return Ok(res),
+        let Ok(media) = fetch.fetch_raw_uncached(&endpoint).await else {
+            return Ok(res);
+        };
+        let playlists = remote_hls(&media);
+        if playlists.is_empty() {
+            return Ok(res);
         }
+        res.assets.extend(playlists);
     }
     fetch.store(cache_key, &res).await;
     Ok(res)
@@ -238,7 +235,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_whose_remote_endpoint_is_a_client_error_is_cached() {
+    async fn get_whose_remote_endpoint_is_a_client_error_is_not_cached() {
         let (fetch, url, origin) = get_from(vec![
             reply("200 OK", REDTUBE_PAGE),
             reply("404 Not Found", ""),
@@ -248,6 +245,30 @@ mod tests {
             .await
             .unwrap();
         assert!(res.assets.is_empty());
-        assert!(fetch.cached::<VideoResponse>(KEY).await.is_some());
+        assert!(fetch.cached::<VideoResponse>(KEY).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn get_after_a_rate_limited_endpoint_caches_the_next_success() {
+        let (fetch, url, origin) = get_from(vec![
+            reply("200 OK", REDTUBE_PAGE),
+            reply("429 Too Many Requests", ""),
+            reply("200 OK", REDTUBE_PAGE),
+            reply("200 OK", REMOTE_ANSWER),
+        ])
+        .await;
+
+        let first = fetch_get_with_remote_hls(&fetch, KEY, &url, &origin, stub_get)
+            .await
+            .unwrap();
+        assert!(first.assets.is_empty());
+        assert!(fetch.cached::<VideoResponse>(KEY).await.is_none());
+
+        let second = fetch_get_with_remote_hls(&fetch, KEY, &url, &origin, stub_get)
+            .await
+            .unwrap();
+        assert_eq!(second.assets.len(), 2);
+        let cached = fetch.cached::<VideoResponse>(KEY).await.unwrap();
+        assert_eq!(cached.assets, second.assets);
     }
 }

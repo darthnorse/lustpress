@@ -74,8 +74,8 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
     lustpress::metrics::init_metrics(config.malloc_trim);
 
     // 5. Initialize shared state
-    let state = match AppState::new(config.clone()).await {
-        Ok(s) => s,
+    let (state, activity_writer) = match AppState::new(config.clone()).await {
+        Ok(started) => started,
         Err(err) => {
             tracing::error!("Failed to initialize AppState: {err}");
             std::process::exit(1);
@@ -106,8 +106,6 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
             cache_maint.run_pending_tasks().await;
         }
     });
-
-    let activity_writer = state.activity.take_writer();
 
     // 5. Build router with CORS
     let app = create_router(state).layer(CorsLayer::permissive());

@@ -556,7 +556,7 @@ mod tests {
         let mut cfg = Config::from_env().expect("default config");
         cfg.redis_url = None;
         cfg.lustpress_graphql = true;
-        let state = AppState::new(cfg).await.expect("app state");
+        let (state, _) = AppState::new(cfg).await.expect("app state");
         create_router(state)
     }
 

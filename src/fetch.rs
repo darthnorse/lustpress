@@ -16,7 +16,7 @@ const PROXY_COOLDOWN_SECS: u64 = 60;
 /// Network-level failures worth one more attempt. Builder, redirect-limit and status errors are
 /// deterministic and would fail the same way again. A truncated or corrupt body surfaces from
 /// `Response::bytes()` as a decode error, indistinguishable from other body read failures.
-/// Timeouts are not retried, so a fetch costs at most one upstream timeout plus fast failures;
+/// Timeouts are not retried here, since a retry would wait out another full client timeout;
 /// reqwest reports a timeout as a request error too, hence the explicit exclusion.
 pub(crate) fn is_transient(err: &reqwest::Error) -> bool {
     !err.is_timeout() && (err.is_connect() || err.is_request() || err.is_body() || err.is_decode())
@@ -571,6 +571,22 @@ pub(crate) mod test_support {
         (addr, hits)
     }
 
+    /// Accepts connections and never replies, so every request times out.
+    pub(crate) async fn silent_server() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::Relaxed);
+                held.push(stream);
+            }
+        });
+        (addr, hits)
+    }
+
     pub(crate) fn fetch_with(client: reqwest::Client) -> FetchService {
         let cache = CacheService::new(64 * 1024, 1, None, false).unwrap();
         FetchService::new(client, None, cache, "test-ua".to_string())
@@ -583,7 +599,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{fetch_with, plain_fetch, scripted_server};
+    use super::test_support::{fetch_with, plain_fetch, scripted_server, silent_server};
     use super::*;
 
     #[test]
@@ -816,9 +832,7 @@ mod tests {
             }
         });
 
-        let direct = reqwest::Client::builder().build().unwrap();
-        let cache = CacheService::new(64 * 1024, 1, None, false).unwrap();
-        let fetch = FetchService::new(direct, None, cache, "test-ua".to_string());
+        let fetch = plain_fetch();
 
         let watch_url = format!("http://{addr}/watch/123");
         let video_key = format!("v2:video:{watch_url}");
@@ -923,14 +937,7 @@ mod tests {
             .unwrap_err();
         assert!(is_transient(&connect_err), "connect: {connect_err:?}");
 
-        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let silent_addr = silent.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((stream, _)) = silent.accept().await {
-                held.push(stream);
-            }
-        });
+        let (silent_addr, _) = silent_server().await;
         let timeout_err = client
             .get(format!("http://{silent_addr}/"))
             .send()
@@ -998,18 +1005,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_timeouts_are_not_retried() {
-        use std::sync::atomic::AtomicUsize;
-        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = silent.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_bg = Arc::clone(&hits);
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((stream, _)) = silent.accept().await {
-                hits_bg.fetch_add(1, Ordering::Relaxed);
-                held.push(stream);
-            }
-        });
+        let (addr, hits) = silent_server().await;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_millis(200))
             .build()

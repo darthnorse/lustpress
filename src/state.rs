@@ -7,6 +7,7 @@ use serde::Serialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
+use tokio::task::JoinHandle;
 use tracing::info;
 
 #[derive(Serialize, Clone)]
@@ -43,7 +44,8 @@ fn base_client_builder(
 }
 
 impl AppState {
-    pub async fn new(config: Config) -> Result<Self, String> {
+    /// Also returns the activity log's writer task, when the log is enabled.
+    pub async fn new(config: Config) -> Result<(Self, Option<JoinHandle<()>>), String> {
         let cache = CacheService::new(
             config.cache_max_bytes,
             config.expire_cache_hours,
@@ -85,19 +87,20 @@ impl AppState {
             config.user_agent.clone(),
         );
 
-        let activity = config
+        let (activity, activity_writer) = config
             .activity_log
             .as_deref()
             .map(ActivityLog::open)
             .unwrap_or_default();
 
-        Ok(Self {
+        let state = Self {
             activity,
             config: Arc::new(config),
             cache: Arc::new(cache),
             fetch: Arc::new(fetch),
             geo_cache: Arc::new(RwLock::new(None)),
-        })
+        };
+        Ok((state, activity_writer))
     }
 
     /// Cache-first Geo IP info (Fixes J1 and N3: 30 min success TTL, 30 sec failure TTL)
