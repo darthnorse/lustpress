@@ -85,8 +85,9 @@ pub fn remote_hls(body: &[u8]) -> Vec<String> {
 
 /// Fetches and parses a video page, then appends the HLS playlists its remote media
 /// endpoint returns. The page alone only holds a short-lived endpoint URL, so the
-/// resolved response is what gets cached; one whose endpoint fetch failed is returned
-/// uncached, so the next request can still find the stream.
+/// resolved response is what gets cached. One whose endpoint failed transiently or
+/// answered without playlists is returned uncached, so the next request can still find
+/// the stream; an endpoint client error is deterministic and is cached as is.
 pub async fn fetch_get_with_remote_hls(
     fetch: &FetchService,
     cache_key: &str,
@@ -99,16 +100,20 @@ pub async fn fetch_get_with_remote_hls(
     }
     let body = fetch.fetch_raw_uncached(url).await?;
     let mut res = parse(&body)?;
-    let mut cacheable = true;
     if let Some(endpoint) = remote_hls_endpoint(&body, origin) {
         match fetch.fetch_raw_uncached(&endpoint).await {
-            Ok(media) => res.assets.extend(remote_hls(&media)),
-            Err(_) => cacheable = false,
+            Ok(media) => {
+                let playlists = remote_hls(&media);
+                if playlists.is_empty() {
+                    return Ok(res);
+                }
+                res.assets.extend(playlists);
+            }
+            Err(AppError::Upstream { status, .. }) if status.is_client_error() => {}
+            Err(_) => return Ok(res),
         }
     }
-    if cacheable {
-        fetch.store(cache_key, &res).await;
-    }
+    fetch.store(cache_key, &res).await;
     Ok(res)
 }
 
@@ -174,65 +179,75 @@ mod tests {
         .unwrap())
     }
 
+    fn reply(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    async fn get_from(server: Vec<Vec<u8>>) -> (FetchService, String, String) {
+        let (addr, _) = crate::fetch::test_support::scripted_server(server).await;
+        let origin = format!("http://{addr}");
+        (
+            crate::fetch::test_support::plain_fetch(),
+            format!("{origin}/123"),
+            origin,
+        )
+    }
+
+    const KEY: &str = "v2:video:test";
+
     #[tokio::test]
     async fn get_with_failed_remote_fetch_is_not_cached() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+        let (fetch, url, origin) = get_from(vec![
+            reply("200 OK", REDTUBE_PAGE),
+            reply("500 Internal Server Error", ""),
+            reply("200 OK", REDTUBE_PAGE),
+            reply("200 OK", REMOTE_ANSWER),
+        ])
+        .await;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let remote_up = Arc::new(AtomicBool::new(false));
-        let remote_up_bg = Arc::clone(&remote_up);
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut buf = [0_u8; 1024];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]);
-                let body = if request.starts_with("GET /media/hls") {
-                    if !remote_up_bg.load(Ordering::Relaxed) {
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                            .await;
-                        continue;
-                    }
-                    REMOTE_ANSWER
-                } else {
-                    REDTUBE_PAGE
-                };
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(head.as_bytes()).await;
-                let _ = stream.write_all(body.as_bytes()).await;
-            }
-        });
-
-        let cache = crate::cache::CacheService::new(64 * 1024, 1, None, false).unwrap();
-        let fetch = FetchService::new(
-            reqwest::Client::builder().build().unwrap(),
-            None,
-            cache,
-            "test-ua".to_string(),
-        );
-        let origin = format!("http://{addr}");
-        let url = format!("{origin}/123");
-        let key = "v2:video:test";
-
-        let first = fetch_get_with_remote_hls(&fetch, key, &url, &origin, stub_get)
+        let first = fetch_get_with_remote_hls(&fetch, KEY, &url, &origin, stub_get)
             .await
             .unwrap();
         assert!(first.assets.is_empty());
-        assert!(fetch.cached::<VideoResponse>(key).await.is_none());
+        assert!(fetch.cached::<VideoResponse>(KEY).await.is_none());
 
-        remote_up.store(true, Ordering::Relaxed);
-        let second = fetch_get_with_remote_hls(&fetch, key, &url, &origin, stub_get)
+        let second = fetch_get_with_remote_hls(&fetch, KEY, &url, &origin, stub_get)
             .await
             .unwrap();
         assert_eq!(second.assets.len(), 2);
-        let cached = fetch.cached::<VideoResponse>(key).await.unwrap();
+        let cached = fetch.cached::<VideoResponse>(KEY).await.unwrap();
         assert_eq!(cached.assets, second.assets);
+    }
+
+    #[tokio::test]
+    async fn get_with_malformed_remote_answer_is_not_cached() {
+        let (fetch, url, origin) = get_from(vec![
+            reply("200 OK", REDTUBE_PAGE),
+            reply("200 OK", "not json"),
+        ])
+        .await;
+        let res = fetch_get_with_remote_hls(&fetch, KEY, &url, &origin, stub_get)
+            .await
+            .unwrap();
+        assert!(res.assets.is_empty());
+        assert!(fetch.cached::<VideoResponse>(KEY).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn get_whose_remote_endpoint_is_a_client_error_is_cached() {
+        let (fetch, url, origin) = get_from(vec![
+            reply("200 OK", REDTUBE_PAGE),
+            reply("404 Not Found", ""),
+        ])
+        .await;
+        let res = fetch_get_with_remote_hls(&fetch, KEY, &url, &origin, stub_get)
+            .await
+            .unwrap();
+        assert!(res.assets.is_empty());
+        assert!(fetch.cached::<VideoResponse>(KEY).await.is_some());
     }
 }

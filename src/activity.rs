@@ -2,16 +2,20 @@ use crate::config::parse_bool_env;
 use crate::providers::listing::{WebSite, parse_page};
 use crate::providers::{eporner, pornhub, redtube, txxx, xhamster, xnxx, xvideos, youporn};
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, Query, Request, State};
+use axum::http::Uri;
 use axum::middleware::Next;
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 const QUEUE_LINES: usize = 1024;
+const MAX_FIELD_CHARS: usize = 512;
 
 /// Append-only JSON-lines log of searches, listings and plays (`ACTIVITY_LOG`).
 /// Lines go through a bounded queue to one writer task, so a slow or failing disk
@@ -19,16 +23,17 @@ const QUEUE_LINES: usize = 1024;
 #[derive(Clone, Default)]
 pub struct ActivityLog {
     tx: Option<mpsc::Sender<String>>,
+    writer: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl ActivityLog {
     /// A file that cannot be opened disables the log instead of failing startup.
     pub fn open(path: &Path) -> Self {
-        let file = match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = match options.open(path) {
             Ok(file) => tokio::fs::File::from_std(file),
             Err(err) => {
                 tracing::warn!(path = %path.display(), "Activity log disabled: {err}");
@@ -36,7 +41,7 @@ impl ActivityLog {
             }
         };
         let (tx, mut rx) = mpsc::channel::<String>(QUEUE_LINES);
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             let mut file = file;
             while let Some(line) = rx.recv().await {
                 if let Err(err) = append_line(&mut file, &line).await {
@@ -44,7 +49,16 @@ impl ActivityLog {
                 }
             }
         });
-        Self { tx: Some(tx) }
+        Self {
+            tx: Some(tx),
+            writer: Arc::new(Mutex::new(Some(writer))),
+        }
+    }
+
+    /// The writer task, which ends once every clone of the log is dropped and the queued
+    /// lines are written. Await it after the server stops so shutdown doesn't lose them.
+    pub fn take_writer(&self) -> Option<JoinHandle<()>> {
+        self.writer.lock().ok()?.take()
     }
 
     fn enabled(&self) -> bool {
@@ -107,7 +121,8 @@ struct Activity {
     url: String,
 }
 
-#[derive(Default)]
+/// A query the handlers would reject (a duplicate key, say) parses as empty and is not logged.
+#[derive(Default, Deserialize)]
 struct Params {
     key: Option<String>,
     id: Option<String>,
@@ -116,34 +131,14 @@ struct Params {
     play: Option<String>,
 }
 
-impl Params {
-    fn parse(query: &str) -> Self {
-        let mut params = Self::default();
-        for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
-            let slot = match name.as_ref() {
-                "key" => &mut params.key,
-                "id" => &mut params.id,
-                "page" => &mut params.page,
-                "via" => &mut params.via,
-                "play" => &mut params.play,
-                _ => continue,
-            };
-            slot.get_or_insert_with(|| value.into_owned());
-        }
-        params
-    }
-}
-
-/// Only first pages are logged, so paging through results doesn't repeat the entry.
-/// Requests for routes a site doesn't have resolve no URL and are not logged.
-fn classify(path: &str, query: Option<&str>) -> Option<Activity> {
-    let (site, route) = path.strip_prefix('/')?.split_once('/')?;
-    let params = Params::parse(query.unwrap_or_default());
-    if parse_page(params.page.as_deref()) != 1 {
-        return None;
-    }
+/// Only first pages of searches and listings are logged, so paging through results doesn't
+/// repeat the entry. Requests for routes a site doesn't have resolve no URL and are not logged.
+fn classify(uri: &Uri) -> Option<Activity> {
+    let (site, route) = uri.path().strip_prefix('/')?.split_once('/')?;
+    let Query(params) = Query::<Params>::try_from_uri(uri).unwrap_or_default();
+    let first_page = parse_page(params.page.as_deref()) == 1;
     let (kind, value) = match route {
-        "search" => {
+        "search" if first_page => {
             let kind = match params.via.as_deref() {
                 Some("tag") => Kind::Tag,
                 Some("performer") => Kind::Performer,
@@ -151,8 +146,8 @@ fn classify(path: &str, query: Option<&str>) -> Option<Activity> {
             };
             (kind, params.key?)
         }
-        "category" => (Kind::Category, params.id?),
-        "uploader" => (Kind::Uploader, params.id?),
+        "category" if first_page => (Kind::Category, params.id?),
+        "uploader" if first_page => (Kind::Uploader, params.id?),
         "get" if params.play.as_deref().is_some_and(parse_bool_env) => (Kind::Play, params.id?),
         _ => return None,
     };
@@ -217,7 +212,7 @@ fn video_url(site: &str, id: &str) -> Option<String> {
         "xhamster" => xhamster::build_xhamster_url(id),
         "youporn" => youporn::build_youporn_url(id),
         "eporner" => eporner::build_eporner_api_get_url(id),
-        "txxx" => txxx::get_api_url(id).ok()?,
+        "txxx" => txxx::get_api_url(id).unwrap_or_default(),
         _ => return None,
     })
 }
@@ -257,7 +252,7 @@ pub async fn record(State(log): State<ActivityLog>, req: Request, next: Next) ->
     if !log.enabled() {
         return next.run(req).await;
     }
-    let Some(activity) = classify(req.uri().path(), req.uri().query()) else {
+    let Some(activity) = classify(req.uri()) else {
         return next.run(req).await;
     };
     let client = req
@@ -290,13 +285,20 @@ pub async fn record(State(log): State<ActivityLog>, req: Request, next: Next) ->
         client,
         site,
         kind,
-        value: entry_value,
-        id: matches!(kind, Kind::Category | Kind::Uploader | Kind::Play).then_some(value),
-        title,
-        url,
+        value: capped(entry_value),
+        id: matches!(kind, Kind::Category | Kind::Uploader | Kind::Play).then(|| capped(value)),
+        title: title.map(capped),
+        url: capped(url),
         ok: (!ok).then_some(false),
     });
     response
+}
+
+fn capped(mut text: String) -> String {
+    if let Some((end, _)) = text.char_indices().nth(MAX_FIELD_CHARS) {
+        text.truncate(end);
+    }
+    text
 }
 
 #[cfg(test)]
@@ -310,12 +312,12 @@ mod tests {
     use std::path::PathBuf;
     use tower::ServiceExt;
 
-    fn kind_of(path_and_query: &str) -> Option<Kind> {
-        let (path, query) = match path_and_query.split_once('?') {
-            Some((p, q)) => (p, Some(q)),
-            None => (path_and_query, None),
-        };
-        classify(path, query).map(|a| a.kind)
+    fn classify_str(uri: &str) -> Option<Activity> {
+        classify(&uri.parse().unwrap())
+    }
+
+    fn kind_of(uri: &str) -> Option<Kind> {
+        classify_str(uri).map(|a| a.kind)
     }
 
     #[test]
@@ -352,6 +354,14 @@ mod tests {
     }
 
     #[test]
+    fn plays_are_logged_whatever_the_page() {
+        assert_eq!(
+            kind_of("/pornhub/get?id=abc&play=1&page=2"),
+            Some(Kind::Play)
+        );
+    }
+
+    #[test]
     fn only_plays_of_get_are_logged() {
         assert_eq!(kind_of("/pornhub/get?id=abc"), None);
         assert_eq!(kind_of("/pornhub/get?id=abc&play=0"), None);
@@ -365,15 +375,15 @@ mod tests {
 
     #[test]
     fn urls_are_the_site_pages_lustpress_fetches() {
-        let activity = classify("/pornhub/search", Some("key=a+b&via=tag")).unwrap();
+        let activity = classify_str("/pornhub/search?key=a+b&via=tag").unwrap();
         assert_eq!(activity.value, "a b");
         assert_eq!(
             activity.url,
             "https://www.pornhub.com/video/search?search=a+b"
         );
-        let activity = classify("/pornhub/category", Some("id=17")).unwrap();
+        let activity = classify_str("/pornhub/category?id=17").unwrap();
         assert_eq!(activity.url, "https://www.pornhub.com/video?c=17");
-        let activity = classify("/pornhub/uploader", Some("id=model/x")).unwrap();
+        let activity = classify_str("/pornhub/uploader?id=model/x").unwrap();
         assert_eq!(activity.url, "https://www.pornhub.com/model/x/videos");
     }
 
@@ -532,6 +542,50 @@ mod tests {
         assert_eq!(failed["kind"], "uploader");
         assert_eq!(failed["id"], "pornstar/x");
         assert_eq!(failed["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn a_txxx_play_with_a_bad_id_is_logged_as_failed() {
+        let path = temp_log();
+        let app = crate::routes::create_router(state_logging_to(Some(path.clone())).await);
+        let played = call(&app, "/txxx/get?id=abc&play=1").await;
+        assert_eq!(played.0, StatusCode::BAD_REQUEST);
+
+        let lines = wait_for_lines(&path, 1).await;
+        std::fs::remove_file(&path).ok();
+        assert_eq!(lines[0]["kind"], "play");
+        assert_eq!(lines[0]["id"], "abc");
+        assert_eq!(lines[0]["url"], "");
+        assert_eq!(lines[0]["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn long_values_are_truncated_on_a_char_boundary() {
+        let path = temp_log();
+        let app = crate::routes::create_router(state_logging_to(Some(path.clone())).await);
+        let id = format!("pornstar/{}", "%C3%A9".repeat(600));
+        let rejected = call(&app, &format!("/pornhub/uploader?id={id}")).await;
+        assert_eq!(rejected.0, StatusCode::BAD_REQUEST);
+
+        let lines = wait_for_lines(&path, 1).await;
+        std::fs::remove_file(&path).ok();
+        for field in ["value", "id", "url"] {
+            let text = lines[0][field].as_str().unwrap();
+            assert_eq!(text.chars().count(), MAX_FIELD_CHARS, "{field}");
+        }
+        assert!(lines[0]["value"].as_str().unwrap().ends_with('\u{e9}'));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_log_file_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_log();
+        let log = ActivityLog::open(&path);
+        assert!(log.enabled());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[tokio::test]

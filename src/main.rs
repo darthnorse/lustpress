@@ -107,6 +107,8 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
         }
     });
 
+    let activity_writer = state.activity.take_writer();
+
     // 5. Build router with CORS
     let app = create_router(state).layer(CorsLayer::permissive());
 
@@ -130,6 +132,14 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .map_err(|e| Box::new(e) as Box<dyn Error>)?;
+
+    if let Some(writer) = activity_writer
+        && tokio::time::timeout(std::time::Duration::from_secs(5), writer)
+            .await
+            .is_err()
+    {
+        tracing::warn!("Activity log writer did not finish; queued lines may be lost");
+    }
 
     info!("Server shutdown completed gracefully.");
     Ok(())

@@ -16,8 +16,10 @@ const PROXY_COOLDOWN_SECS: u64 = 60;
 /// Network-level failures worth one more attempt. Builder, redirect-limit and status errors are
 /// deterministic and would fail the same way again. A truncated or corrupt body surfaces from
 /// `Response::bytes()` as a decode error, indistinguishable from other body read failures.
+/// Timeouts are not retried, so a fetch costs at most one upstream timeout plus fast failures;
+/// reqwest reports a timeout as a request error too, hence the explicit exclusion.
 pub(crate) fn is_transient(err: &reqwest::Error) -> bool {
-    err.is_connect() || err.is_timeout() || err.is_request() || err.is_body() || err.is_decode()
+    !err.is_timeout() && (err.is_connect() || err.is_request() || err.is_body() || err.is_decode())
 }
 
 /// Runs an idempotent upstream attempt, repeating it once on a transient error. Each client call
@@ -539,7 +541,49 @@ impl FetchService {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Serves `responses` in order, one per connection, repeating the last one.
+    pub(crate) async fn scripted_server<R>(
+        responses: Vec<R>,
+    ) -> (std::net::SocketAddr, Arc<AtomicUsize>)
+    where
+        R: AsRef<[u8]> + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let n = hits_bg.fetch_add(1, Ordering::Relaxed);
+                let reply = responses[n.min(responses.len() - 1)].as_ref();
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(reply).await;
+            }
+        });
+        (addr, hits)
+    }
+
+    pub(crate) fn fetch_with(client: reqwest::Client) -> FetchService {
+        let cache = CacheService::new(64 * 1024, 1, None, false).unwrap();
+        FetchService::new(client, None, cache, "test-ua".to_string())
+    }
+
+    pub(crate) fn plain_fetch() -> FetchService {
+        fetch_with(reqwest::Client::builder().build().unwrap())
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::{fetch_with, plain_fetch, scripted_server};
     use super::*;
 
     #[test]
@@ -846,29 +890,6 @@ mod tests {
         }
     }
 
-    async fn scripted_server(
-        responses: Vec<&'static [u8]>,
-    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
-        use std::sync::atomic::AtomicUsize;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_bg = Arc::clone(&hits);
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let n = hits_bg.fetch_add(1, Ordering::Relaxed);
-                let reply = responses[n.min(responses.len() - 1)];
-                let mut buf = [0_u8; 1024];
-                let _ = stream.read(&mut buf).await;
-                let _ = stream.write_all(reply).await;
-            }
-        });
-        (addr, hits)
-    }
-
     const TRUNCATED: &[u8] =
         b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc";
     const COMPLETE: &[u8] =
@@ -886,7 +907,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_transient_errors_are_classified_retryable() {
+    async fn test_transient_errors_are_classified_retryable_but_timeouts_are_not() {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_millis(300))
             .build()
@@ -916,7 +937,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(timeout_err.is_timeout());
-        assert!(is_transient(&timeout_err), "timeout: {timeout_err:?}");
+        assert!(!is_transient(&timeout_err), "timeout: {timeout_err:?}");
 
         let (addr, _) = scripted_server(vec![TRUNCATED]).await;
         let truncated_err = bytes_error(&client, format!("http://{addr}/")).await;
@@ -954,16 +975,6 @@ mod tests {
         assert!(!is_transient(&redirect_err));
     }
 
-    fn plain_fetch() -> FetchService {
-        let cache = CacheService::new(4096, 1, None, false).unwrap();
-        FetchService::new(
-            reqwest::Client::builder().build().unwrap(),
-            None,
-            cache,
-            "test-ua".to_string(),
-        )
-    }
-
     #[tokio::test]
     async fn test_truncated_body_is_retried_once_and_succeeds() {
         let (addr, hits) = scripted_server(vec![TRUNCATED, COMPLETE]).await;
@@ -983,6 +994,31 @@ mod tests {
             .await;
         assert!(matches!(result, Err(AppError::Internal(_))));
         assert_eq!(hits.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn test_timeouts_are_not_retried() {
+        use std::sync::atomic::AtomicUsize;
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = silent.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                hits_bg.fetch_add(1, Ordering::Relaxed);
+                held.push(stream);
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let result = fetch_with(client)
+            .fetch_raw_uncached(&format!("http://{addr}/"))
+            .await;
+        assert!(result.is_err());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

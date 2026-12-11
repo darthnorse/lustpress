@@ -536,7 +536,8 @@ Set `ACTIVITY_LOG` to a file path to append one JSON object per line for every f
 ```
 
 - `kind`: `search` (`/search?key=`), `tag` / `performer` (`/search?key=&via=tag` or `via=performer`), `category` and `uploader` (value and `id` = the id), `play` (`/get?id=&play=1`; a plain `get` is not logged)
-- `client` is the TCP peer address; `url` is the site page fetched (or that would be fetched); `"ok":false` marks a request that failed
+- `client` is the TCP peer address; `url` is the site page fetched (or that would be fetched; empty when the id cannot form one); `"ok":false` marks a request that failed
+- `value`, `id`, `title` and `url` are cut to 512 characters; a new log file is created readable by its owner only (0600)
 - Pages after the first are not logged; cached answers are. `via` and `play` change nothing else about the request.
 
 ## Status response
