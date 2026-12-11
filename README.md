@@ -528,17 +528,19 @@ PornHub, Xnxx, RedTube, Xvideos and YouPorn also serve the site's own listings, 
 
 ### Activity log
 
-Set `ACTIVITY_LOG` to a file path to append one JSON object per line for every first-page search, category or uploader listing, and every play. Unset, nothing is written.
+Set `ACTIVITY_LOG` to a file path to append one JSON object per line for every feed, search, category or uploader listing page, details view and play. Unset, nothing is written.
 
 ```json
 {"ts":"2026-12-10T21:30:00Z","client":"192.168.1.93","site":"pornhub","kind":"search","value":"milf","url":"https://www.pornhub.com/video/search?search=milf"}
 {"ts":"2026-12-10T21:31:12Z","client":"192.168.1.93","site":"pornhub","kind":"play","value":"Some title","id":"6484dd996d97a","title":"Some title","url":"https://www.pornhub.com/view_video.php?viewkey=6484dd996d97a"}
 ```
 
-- `kind`: `search` (`/search?key=`), `tag` / `performer` (`/search?key=&via=tag` or `via=performer`), `category` and `uploader` (value and `id` = the id), `play` (`/get?id=&play=1`; a plain `get` is not logged)
+- `kind`: `browse` (`/front`, `/newest`, `/top`, `/categories`; value = the route), `search` (`/search?key=`), `tag` / `performer` (`/search?key=&via=tag` or `via=performer`), `category` and `uploader` (value and `id` = the id), `view` (`/get?id=`) and `play` (`/get?id=&play=1`), both with the video title as value and `title`
 - `client` is the TCP peer address; `url` is the site page fetched (or that would be fetched; empty when the id cannot form one); `"ok":false` marks a request that failed
 - `value`, `id`, `title` and `url` are cut to 512 characters; a new log file is created readable by its owner only (0600)
-- Pages after the first are not logged; cached answers are. `via` and `play` change nothing else about the request.
+- Listings past the first page carry `"page":N`; cached answers are logged too. `via` and `play` change nothing else about the request.
+
+Deploying, testing and merging upstream into this fork: see [FORK.md](FORK.md).
 
 ## Status response
 
