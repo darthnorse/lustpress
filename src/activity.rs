@@ -1,5 +1,5 @@
 use crate::config::parse_bool_env;
-use crate::providers::listing::{WebSite, parse_page};
+use crate::providers::listing::{Newest, WebSite, parse_page};
 use crate::providers::{eporner, pornhub, redtube, txxx, xhamster, xnxx, xvideos, youporn};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Query, Request, State};
@@ -16,7 +16,8 @@ use tokio::task::JoinHandle;
 const QUEUE_LINES: usize = 1024;
 const MAX_FIELD_CHARS: usize = 512;
 
-/// Append-only JSON-lines log of searches, listings and plays (`ACTIVITY_LOG`).
+/// Append-only JSON-lines log of browsing, searches, listings, viewed and played videos
+/// (`ACTIVITY_LOG`).
 /// Lines go through a bounded queue to one writer task, so a slow or failing disk
 /// never holds up a request: a full queue drops the line with a warning.
 #[derive(Clone, Default)]
@@ -83,7 +84,15 @@ enum Kind {
     Performer,
     Category,
     Uploader,
+    Browse,
+    View,
     Play,
+}
+
+impl Kind {
+    fn is_video(self) -> bool {
+        matches!(self, Kind::View | Kind::Play)
+    }
 }
 
 #[derive(Serialize)]
@@ -99,6 +108,8 @@ struct Entry {
     title: Option<String>,
     url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    page: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ok: Option<bool>,
 }
 
@@ -107,9 +118,11 @@ struct Entry {
 struct Activity {
     site: String,
     kind: Kind,
-    /// The search key, or the category, uploader or video id.
+    /// The search key, the feed name, or the category, uploader or video id.
     value: String,
     url: String,
+    /// Set past the first page of a paged listing.
+    page: Option<u32>,
 }
 
 /// A query the handlers would reject (a duplicate key, say) parses as empty and is not logged.
@@ -122,8 +135,9 @@ struct Params {
     play: Option<String>,
 }
 
-/// Only first pages of searches and listings are logged, so paging through results doesn't
-/// repeat the entry. Requests for routes a site doesn't have resolve no URL and are not logged.
+/// Requests for routes a site doesn't have resolve no URL and are not logged. A `get`
+/// without `play=1` is a details page view; Backroom also sends one to refresh an expired
+/// stream link mid-playback.
 fn classify(uri: &Uri) -> Option<Activity> {
     let (site, route) = uri.path().strip_prefix('/')?.split_once('/')?;
     let Query(params) = Query::<Params>::try_from_uri(uri).unwrap_or_default();
@@ -138,57 +152,70 @@ fn classify(uri: &Uri) -> Option<Activity> {
         }
         "category" => (Kind::Category, params.id?),
         "uploader" => (Kind::Uploader, params.id?),
+        "front" | "newest" | "top" | "categories" => (Kind::Browse, route.to_string()),
         "get" if params.play.as_deref().is_some_and(parse_bool_env) => (Kind::Play, params.id?),
+        "get" => (Kind::View, params.id?),
         _ => return None,
     };
-    if value.is_empty() || (kind != Kind::Play && parse_page(params.page.as_deref()) != 1) {
+    if value.is_empty() {
         return None;
     }
-    let url = site_url(site, kind, &value)?;
+    let page = if kind.is_video() || route == "categories" {
+        1
+    } else {
+        parse_page(params.page.as_deref())
+    };
+    let url = site_url(site, kind, &value, page)?;
     Some(Activity {
         site: site.to_string(),
         kind,
         value,
         url,
+        page: (page > 1).then_some(page),
     })
 }
 
-fn site_url(site: &str, kind: Kind, value: &str) -> Option<String> {
+fn site_url(site: &str, kind: Kind, value: &str, page: u32) -> Option<String> {
     match kind {
-        Kind::Search | Kind::Tag | Kind::Performer => search_url(site, value),
-        Kind::Category | Kind::Uploader => listing_url(site, kind, value),
-        Kind::Play => video_url(site, value),
+        Kind::Search | Kind::Tag | Kind::Performer => search_url(site, value, page),
+        Kind::Category | Kind::Uploader | Kind::Browse => listing_url(site, kind, value, page),
+        Kind::View | Kind::Play => video_url(site, value),
     }
 }
 
-fn search_url(site: &str, key: &str) -> Option<String> {
+fn search_url(site: &str, key: &str, page: u32) -> Option<String> {
     Some(match site {
-        "pornhub" => pornhub::search_url(key, 1),
-        "xnxx" => xnxx::search_url(key, 1),
-        "redtube" => redtube::search_url(key, 1),
-        "xvideos" => xvideos::search_url(key, 1),
-        "xhamster" => xhamster::search_url(key, 1),
-        "youporn" => youporn::search_url(key, 1),
-        "eporner" => eporner::search_url(key, 1),
-        "txxx" => txxx::search_api_url(key, 1),
+        "pornhub" => pornhub::search_url(key, page),
+        "xnxx" => xnxx::search_url(key, page),
+        "redtube" => redtube::search_url(key, page),
+        "xvideos" => xvideos::search_url(key, page),
+        "xhamster" => xhamster::search_url(key, page),
+        "youporn" => youporn::search_url(key, page),
+        "eporner" => eporner::search_url(key, page),
+        "txxx" => txxx::search_api_url(key, page),
         _ => return None,
     })
 }
 
-fn listing_url(site: &str, kind: Kind, id: &str) -> Option<String> {
-    fn web_url<S: WebSite>(kind: Kind, id: &str) -> String {
-        if kind == Kind::Category {
-            S::category_url(id, 1)
-        } else {
-            S::uploader_url(id, 1)
+fn listing_url(site: &str, kind: Kind, value: &str, page: u32) -> Option<String> {
+    fn web_url<S: WebSite>(kind: Kind, value: &str, page: u32) -> String {
+        match (kind, value) {
+            (Kind::Category, _) => S::category_url(value, page),
+            (Kind::Uploader, _) => S::uploader_url(value, page),
+            (_, "front") => S::front_url(page),
+            (_, "top") => S::top_url(page),
+            (_, "categories") => S::categories_url(),
+            _ => match S::newest(page) {
+                Newest::Fetch(url) | Newest::Unavailable(url) => url,
+            },
         }
     }
     Some(match site {
-        "pornhub" => web_url::<pornhub::Site>(kind, id),
-        "xnxx" => web_url::<xnxx::Site>(kind, id),
-        "redtube" => web_url::<redtube::Site>(kind, id),
-        "xvideos" => web_url::<xvideos::Site>(kind, id),
-        "youporn" => web_url::<youporn::Site>(kind, id),
+        "pornhub" => web_url::<pornhub::Site>(kind, value, page),
+        "xnxx" => web_url::<xnxx::Site>(kind, value, page),
+        "redtube" => web_url::<redtube::Site>(kind, value, page),
+        "xvideos" => web_url::<xvideos::Site>(kind, value, page),
+        "youporn" => web_url::<youporn::Site>(kind, value, page),
         _ => return None,
     })
 }
@@ -208,36 +235,36 @@ fn video_url(site: &str, id: &str) -> Option<String> {
 }
 
 #[derive(Deserialize)]
-struct PlayedVideo {
-    data: PlayedData,
+struct VideoBody {
+    data: VideoTitle,
     source: String,
 }
 
 #[derive(Deserialize)]
-struct PlayedData {
+struct VideoTitle {
     title: String,
 }
 
-/// Buffers a played video's JSON for its title and page URL (eporner and txxx fetch an API
+/// Buffers a viewed or played video's JSON for its title and page URL (eporner and txxx fetch an API
 /// URL, but answer with the video page as `source`). The body is already in memory, so
 /// buffering costs a copy, not a wait.
-async fn read_played(response: Response) -> (Response, Option<PlayedVideo>) {
+async fn read_video(response: Response) -> (Response, Option<VideoBody>) {
     let (parts, body) = response.into_parts();
     match axum::body::to_bytes(body, usize::MAX).await {
         Ok(bytes) => {
-            let played = serde_json::from_slice(&bytes).ok();
-            (Response::from_parts(parts, Body::from(bytes)), played)
+            let video = serde_json::from_slice(&bytes).ok();
+            (Response::from_parts(parts, Body::from(bytes)), video)
         }
         Err(err) => {
-            tracing::warn!("Activity log could not read a played video: {err}");
+            tracing::warn!("Activity log could not read a video: {err}");
             (Response::from_parts(parts, Body::empty()), None)
         }
     }
 }
 
-/// Middleware: logs searches, tag/performer searches (`via`), category and uploader
-/// listings and plays (`get` with `play=1`), from cache or upstream alike, with
-/// `"ok":false` when the request failed.
+/// Middleware: logs feeds and the category list, searches, tag/performer searches (`via`),
+/// category and uploader listings with their page, details views (`get`) and plays (`get`
+/// with `play=1`), from cache or upstream alike, with `"ok":false` when the request failed.
 pub async fn record(State(log): State<ActivityLog>, req: Request, next: Next) -> Response {
     if !log.enabled() {
         return next.run(req).await;
@@ -257,16 +284,17 @@ pub async fn record(State(log): State<ActivityLog>, req: Request, next: Next) ->
         kind,
         value,
         mut url,
+        page,
     } = activity;
     let mut entry_value = value.clone();
     let mut title = None;
-    if kind == Kind::Play && ok {
-        let played;
-        (response, played) = read_played(response).await;
-        if let Some(played) = played {
-            entry_value.clone_from(&played.data.title);
-            title = Some(played.data.title);
-            url = played.source;
+    if kind.is_video() && ok {
+        let video;
+        (response, video) = read_video(response).await;
+        if let Some(video) = video {
+            entry_value.clone_from(&video.data.title);
+            title = Some(video.data.title);
+            url = video.source;
         }
     }
 
@@ -276,9 +304,11 @@ pub async fn record(State(log): State<ActivityLog>, req: Request, next: Next) ->
         site,
         kind,
         value: capped(entry_value),
-        id: matches!(kind, Kind::Category | Kind::Uploader | Kind::Play).then(|| capped(value)),
+        id: (kind.is_video() || matches!(kind, Kind::Category | Kind::Uploader))
+            .then(|| capped(value)),
         title: title.map(capped),
         url: capped(url),
+        page,
         ok: (!ok).then_some(false),
     });
     response
@@ -336,31 +366,41 @@ mod tests {
     }
 
     #[test]
-    fn only_first_pages_are_logged() {
-        assert_eq!(kind_of("/pornhub/search?key=a&page=1"), Some(Kind::Search));
-        assert_eq!(kind_of("/pornhub/search?key=a&page=2"), None);
-        assert_eq!(kind_of("/pornhub/category?id=17&page=3"), None);
-        assert_eq!(kind_of("/pornhub/uploader?id=model/x&page=2"), None);
+    fn later_pages_carry_their_page_number() {
+        let page_of = |uri| classify_str(uri).unwrap().page;
+        assert_eq!(page_of("/pornhub/search?key=a&page=1"), None);
+        assert_eq!(page_of("/pornhub/search?key=a&page=2"), Some(2));
+        assert_eq!(page_of("/pornhub/category?id=17&page=3"), Some(3));
+        assert_eq!(page_of("/pornhub/uploader?id=model/x&page=2"), Some(2));
+        assert_eq!(page_of("/pornhub/front?page=4"), Some(4));
+        assert_eq!(page_of("/pornhub/categories?page=2"), None);
+        assert_eq!(page_of("/pornhub/get?id=abc&play=1&page=2"), None);
+        assert_eq!(page_of("/pornhub/get?id=abc&page=2"), None);
     }
 
     #[test]
-    fn plays_are_logged_whatever_the_page() {
-        assert_eq!(
-            kind_of("/pornhub/get?id=abc&play=1&page=2"),
-            Some(Kind::Play)
-        );
-    }
-
-    #[test]
-    fn only_plays_of_get_are_logged() {
-        assert_eq!(kind_of("/pornhub/get?id=abc"), None);
-        assert_eq!(kind_of("/pornhub/get?id=abc&play=0"), None);
+    fn gets_are_views_unless_played() {
+        assert_eq!(kind_of("/pornhub/get?id=abc"), Some(Kind::View));
+        assert_eq!(kind_of("/pornhub/get?id=abc&play=0"), Some(Kind::View));
         assert_eq!(kind_of("/pornhub/get?id=abc&play=1"), Some(Kind::Play));
         assert_eq!(kind_of("/pornhub/related?id=abc&play=1"), None);
-        assert_eq!(kind_of("/pornhub/front"), None);
-        assert_eq!(kind_of("/pornhub/newest"), None);
+        assert_eq!(kind_of("/pornhub/get?id="), None);
         assert_eq!(kind_of("/pornhub/search?key="), None);
         assert_eq!(kind_of("/pornhub/search"), None);
+    }
+
+    #[test]
+    fn feeds_and_the_category_list_are_browsing() {
+        for feed in ["front", "newest", "top", "categories"] {
+            let activity = classify_str(&format!("/xnxx/{feed}")).unwrap();
+            assert_eq!(activity.kind, Kind::Browse);
+            assert_eq!(activity.value, feed);
+        }
+        assert_eq!(
+            classify_str("/pornhub/front?page=2").unwrap().url,
+            pornhub::Site::front_url(2)
+        );
+        assert_eq!(kind_of("/xhamster/front"), None);
     }
 
     #[test]
@@ -477,7 +517,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cached_plays_and_searches_are_logged_and_via_and_play_change_nothing_else() {
+    async fn cached_views_plays_and_searches_are_logged_and_via_and_play_change_nothing_else() {
         let path = temp_log();
         let state = state_logging_to(Some(path.clone())).await;
         cache_video(&state).await;
@@ -486,6 +526,10 @@ mod tests {
         let app = crate::routes::create_router(state);
 
         let details = call(&app, &format!("/pornhub/get?id={VIDEO_ID}")).await;
+        let viewed = wait_for_lines(&path, 1).await;
+        assert_eq!(viewed[0]["kind"], "view");
+        assert_eq!(viewed[0]["title"], "A \"quoted\" title");
+        assert_eq!(viewed[0]["id"], VIDEO_ID);
         let played = call(&app, &format!("/pornhub/get?id={VIDEO_ID}&play=1")).await;
         assert_eq!(details.0, StatusCode::OK);
         assert_eq!(played, details, "play=1 must not change the response");
@@ -500,11 +544,11 @@ mod tests {
         let rejected = call(&app, "/pornhub/uploader?id=pornstar/x").await;
         assert_eq!(rejected.0, StatusCode::BAD_REQUEST);
 
-        let lines = wait_for_lines(&path, 4).await;
+        let lines = wait_for_lines(&path, 6).await;
         std::fs::remove_file(&path).ok();
-        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines.len(), 6, "{lines:?}");
 
-        let play = &lines[0];
+        let play = &lines[1];
         assert_eq!(play["kind"], "play");
         assert_eq!(play["site"], "pornhub");
         assert_eq!(play["client"], "10.1.2.3");
@@ -519,16 +563,21 @@ mod tests {
             "{ts}"
         );
 
-        assert_eq!(lines[1]["kind"], "search");
-        assert_eq!(lines[1]["value"], "a b");
-        assert!(lines[1].get("id").is_none());
-        assert_eq!(lines[2]["kind"], "tag");
+        assert_eq!(lines[2]["kind"], "search");
+        assert_eq!(lines[2]["value"], "a b");
+        assert!(lines[2].get("id").is_none());
+        assert!(lines[2].get("page").is_none());
+        assert_eq!(lines[3]["kind"], "tag");
         assert_eq!(
-            lines[2]["url"],
+            lines[3]["url"],
             "https://www.pornhub.com/video/search?search=a+b"
         );
 
-        let failed = &lines[3];
+        assert_eq!(lines[4]["kind"], "tag");
+        assert_eq!(lines[4]["page"], 2);
+        assert_eq!(lines[4]["url"], pornhub::search_url("a b", 2));
+
+        let failed = &lines[5];
         assert_eq!(failed["kind"], "uploader");
         assert_eq!(failed["id"], "pornstar/x");
         assert_eq!(failed["ok"], false);
